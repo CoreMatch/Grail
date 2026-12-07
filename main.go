@@ -47,6 +47,7 @@ func run(ctx context.Context, args []string, transport http.RoundTripper) error 
 	derivedVersion := flags.String("derived-version", "", "provenance: source release version")
 	derivedNote := flags.String("derived-note", "", "provenance: summary of changes")
 	sameContent := flags.Bool("same-content", false, "declare bytes identical to the source release")
+	force := flags.Bool("force", false, "publish even if the channel's latest version was built from the same commit")
 	var resources resourceFlags
 	flags.Var(&resources, "resource", "name:platform:path (repeatable)")
 	if err := flags.Parse(args); err != nil {
@@ -69,6 +70,25 @@ func run(ctx context.Context, args []string, transport http.RoundTripper) error 
 	}
 	cl := client.New(*base).WithBearer(token)
 	cl.HTTP.Transport = transport
+	// commit 去重：渠道 latest 已由同一 commit 构建时静默跳过（--force 覆盖）。
+	// 读取凭据用 GRAIL_READ_TOKEN，缺省回退到发布 token；查询失败显式报错。
+	if !*force && *commit != "" {
+		readToken := os.Getenv("GRAIL_READ_TOKEN")
+		if readToken == "" {
+			readToken = token
+		}
+		rc := client.New(*base).WithBearer(readToken)
+		rc.HTTP.Transport = transport
+		latest, err := rc.ResolveLatest(ctx, *project, *channel)
+		if err != nil {
+			return fmt.Errorf("resolve latest for commit dedup: %w", err)
+		}
+		if latest != nil && latest.Provenance.Commit == *commit {
+			fmt.Printf("Skipped %s/%s: latest %s already built from commit %s (use --force to publish anyway)\n",
+				*project, *channel, latest.Version, *commit)
+			return nil
+		}
+	}
 	req := model.PublishRequest{
 		Version: *version,
 		Provenance: model.Provenance{

@@ -138,6 +138,30 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 	return nil
 }
 
+// ResolveLatest 解析渠道当前 latest 版本；渠道尚无可解析版本（404）
+// 时返回 nil, nil，其余非 2xx 返回错误。
+func (c *Client) ResolveLatest(ctx context.Context, project, channel string) (*model.ResolveResponse, error) {
+	path := fmt.Sprintf("/v1/projects/%s/channels/%s/resolve", url.PathEscape(project), url.PathEscape(channel))
+	q := url.Values{}
+	q.Set("version", "latest")
+	resp, err := c.Do(ctx, http.MethodGet, path, q, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errorFromResponse(resp)
+	}
+	var out model.ResolveResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SyncChanges 拉取同步增量（节点身份）。
 func (c *Client) SyncChanges(ctx context.Context, since string) (*model.SyncChanges, error) {
 	q := url.Values{}

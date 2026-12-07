@@ -15,3 +15,9 @@ Repeat `--resource` for additional platforms. Retrying an identical version retu
 For build provenance, use `--builder` and `--commit`. To record the source
 release, pass `--derived-channel` and `--derived-version`, with optional
 `--derived-note` and `--same-content`.
+
+Commit dedup: when `--commit` is given, Grail resolves the channel's latest
+version first and silently skips publishing (exit 0) if it was built from the
+same commit. Pass `--force` to publish anyway. The resolve uses
+`GRAIL_READ_TOKEN` (falling back to `GRAIL_PUBLISH_TOKEN`); a failed resolve
+is a hard error, never a silent skip.
