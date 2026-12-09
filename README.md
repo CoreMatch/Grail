@@ -24,12 +24,19 @@ is a hard error, never a silent skip.
 
 ## Desktop app
 
-The Wails desktop app can select local files, set each resource's name and
-platform, and publish to a Cupbearer origin. Set tokens in the form or leave
-them blank to use the same environment variables as the CLI.
+The Wails desktop app covers every CLI flag and adds the surrounding workflow:
 
-Grail remembers the origin, project, channel, default platform, and builder
-in `grail/preferences.json` under the OS user configuration directory (for
+- **渠道现状**：查询渠道 latest（版本、发布序号、提交、构建器、资源），并在 Commit 与 latest 相同时提示会被跳过。
+- **产物**：文件对话框多选，或直接输入路径添加；每个资源可单独设置资源名与平台。
+- **构建来源**：一键从产物所在仓库读取 Git 提交。
+- **发布后校验**：回读签名清单，并按规范取件 URL 逐个下载比对摘要与大小；失败会明确标红而不是静默通过。
+- **复制等效 CLI 命令**：把当前表单转成可直接粘贴的 `grail …` 命令（令牌仍走环境变量）。
+- **本次会话**：保留最近 10 次发布记录，可一键回填参数。
+
+Set tokens in the form or leave them blank to use the same environment variables as the CLI.
+
+Grail remembers the origin, project, channel, default platform, builder, and the
+verification toggle in `grail/preferences.json` under the OS user configuration directory (for
 example, `~/.config/grail/preferences.json` on Linux). Changes are saved when
 you leave a preference field. Tokens, version, commit, release lineage, and
 selected files are entered per session.
