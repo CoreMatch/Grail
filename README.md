@@ -21,3 +21,22 @@ version first and silently skips publishing (exit 0) if it was built from the
 same commit. Pass `--force` to publish anyway. The resolve uses
 `GRAIL_READ_TOKEN` (falling back to `GRAIL_PUBLISH_TOKEN`); a failed resolve
 is a hard error, never a silent skip.
+
+## Desktop app
+
+The Wails desktop app can select local files, set each resource's name and
+platform, and publish to a Cupbearer origin. Set tokens in the form or leave
+them blank to use the same environment variables as the CLI. Form values are
+kept in memory for the current session.
+
+Build and launch from the repository root on Linux with GTK 3 and WebKitGTK 4.1
+development packages installed:
+
+```sh
+go build -tags "desktop,production,webkit2_41" -o grail-desktop .
+./grail-desktop
+```
+
+On macOS or Windows use `-tags "desktop,production"` and name the Windows
+binary `grail-desktop.exe`. The desktop build uses embedded assets and does
+not require Node.js or the Wails CLI.
