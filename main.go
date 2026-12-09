@@ -97,6 +97,10 @@ func validOrigin(rawURL string) bool {
 }
 
 func publish(ctx context.Context, input publishInput, token, readToken string, transport http.RoundTripper) (string, error) {
+	return publishWith(ctx, input, token, readToken, transport, nil)
+}
+
+func publishWith(ctx context.Context, input publishInput, token, readToken string, transport http.RoundTripper, progress func(string)) (string, error) {
 	if !validOrigin(input.BaseURL) {
 		return "", fmt.Errorf("--base-url must be an HTTP(S) origin URL")
 	}
@@ -121,6 +125,9 @@ func publish(ctx context.Context, input publishInput, token, readToken string, t
 		}
 		rc := client.New(input.BaseURL).WithBearer(readToken)
 		rc.HTTP.Transport = transport
+		if progress != nil {
+			progress(fmt.Sprintf("查询 %s/%s 的 latest", input.Project, input.Channel))
+		}
 		latest, err := rc.ResolveLatest(ctx, input.Project, input.Channel)
 		if err != nil {
 			return "", fmt.Errorf("resolve latest for commit dedup: %w", err)
@@ -143,6 +150,9 @@ func publish(ctx context.Context, input publishInput, token, readToken string, t
 		}
 	}
 	for _, resource := range input.Resources {
+		if progress != nil {
+			progress(fmt.Sprintf("上传 %s（%s）", resource.Name, resource.Platform))
+		}
 		item, err := upload(ctx, cl, resource.Name, resource.Platform, resource.Path)
 		if err != nil {
 			return "", fmt.Errorf("upload %s: %w", resource.Path, err)
@@ -155,6 +165,9 @@ func publish(ctx context.Context, input publishInput, token, readToken string, t
 		Channel   string          `json:"channel"`
 		Version   string          `json:"version"`
 		Signature model.Signature `json:"signature"`
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("请求签发 %s/%s/%s", input.Project, input.Channel, input.Version))
 	}
 	if err := cl.PostJSON(ctx, path, req, &published); err != nil {
 		return "", fmt.Errorf("publish version: %w", err)

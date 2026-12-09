@@ -16,6 +16,7 @@ type desktopPreferences struct {
 	Channel         string `json:"channel"`
 	DefaultPlatform string `json:"defaultPlatform"`
 	Builder         string `json:"builder"`
+	Verify          *bool  `json:"verify,omitempty"`
 }
 
 func preferencesPath() (string, error) {

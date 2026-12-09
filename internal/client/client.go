@@ -162,6 +162,18 @@ func (c *Client) ResolveLatest(ctx context.Context, project, channel string) (*m
 	return &out, nil
 }
 
+// ResolveVersion 解析指定版本（pinned）；任何非 2xx（含 404）都返回错误。
+func (c *Client) ResolveVersion(ctx context.Context, project, channel, version string) (*model.ResolveResponse, error) {
+	path := fmt.Sprintf("/v1/projects/%s/channels/%s/resolve", url.PathEscape(project), url.PathEscape(channel))
+	q := url.Values{}
+	q.Set("version", version)
+	var out model.ResolveResponse
+	if err := c.GetJSON(ctx, path, q, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SyncChanges 拉取同步增量（节点身份）。
 func (c *Client) SyncChanges(ctx context.Context, since string) (*model.SyncChanges, error) {
 	q := url.Values{}
