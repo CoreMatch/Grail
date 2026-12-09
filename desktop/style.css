@@ -37,6 +37,9 @@ input::placeholder { color: #5c7063; }
 input[type="checkbox"] { accent-color: #256448; }
 
 .section-head, footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.artifact-actions { display: flex; align-items: end; gap: 10px; }
+.artifact-actions label { max-width: 130px; }
+#preferences-status { margin-top: 8px; color: #973523; overflow-wrap: anywhere; }
 #empty { margin-top: 8px; }
 #artifacts { list-style: none; margin: 0; padding: 0; }
 #artifacts li { margin-top: 12px; padding-top: 12px; border-top: 1px solid #e1e8e2; }

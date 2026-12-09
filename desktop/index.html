@@ -15,7 +15,7 @@
       <p>上传已构建的文件，由 Cupbearer 签名发布。部署可在 Cupbearer 单独触发。</p>
     </header>
     <form id="publish">
-      <fieldset id="fields">
+      <fieldset id="fields" disabled>
         <section class="panel grid" aria-label="发布目标">
           <label class="wide">Cupbearer 原站
             <input name="baseURL" type="url" placeholder="https://artifacts.example.com" required>
@@ -37,7 +37,10 @@
         <section class="panel" aria-labelledby="artifact-title">
           <div class="section-head">
             <h2 id="artifact-title">产物</h2>
-            <button type="button" class="secondary" id="select">选择文件</button>
+            <div class="artifact-actions">
+              <label>默认平台<input name="defaultPlatform" value="linux-amd64"></label>
+              <button type="button" class="secondary" id="select">选择文件</button>
+            </div>
           </div>
           <p id="empty">可以一次选择多个文件，再分别设置资源名和目标平台。</p>
           <ul id="artifacts"></ul>
@@ -66,6 +69,7 @@
           </div>
         </details>
       </fieldset>
+      <p id="preferences-status" role="status" hidden></p>
 
       <footer>
         <p id="status" role="status" aria-live="polite"></p>
@@ -79,7 +83,7 @@
       <p class="file"></p>
       <div class="resource">
         <label>资源名<input name="name" required></label>
-        <label>平台<input name="platform" value="linux-amd64" required></label>
+        <label>平台<input name="platform" required></label>
         <button type="button" class="remove">移除</button>
       </div>
     </li>

@@ -6,6 +6,42 @@ const status = document.querySelector("#status");
 const list = document.querySelector("#artifacts");
 const empty = document.querySelector("#empty");
 const rowTemplate = document.querySelector("#artifact-row");
+const preferencesStatus = document.querySelector("#preferences-status");
+const preferenceFields = ["baseURL", "project", "channel", "defaultPlatform", "builder"];
+let pendingSave = Promise.resolve();
+
+function showPreferencesStatus(message) {
+  preferencesStatus.textContent = message;
+  preferencesStatus.hidden = !message;
+}
+
+async function loadPreferences() {
+  try {
+    const prefs = await window.go.main.DesktopApp.LoadPreferences();
+    for (const name of preferenceFields) {
+      if (prefs[name]) form.elements.namedItem(name).value = prefs[name];
+    }
+  } catch (error) {
+    showPreferencesStatus(`读取发布设置失败：${error}`);
+  } finally {
+    fields.disabled = false;
+  }
+}
+
+form.addEventListener("change", (event) => {
+  if (!preferenceFields.includes(event.target.name)) return;
+  const prefs = Object.fromEntries(preferenceFields.map((name) => [
+    name, form.elements.namedItem(name).value.trim(),
+  ]));
+  pendingSave = pendingSave.then(async () => {
+    try {
+      await window.go.main.DesktopApp.SavePreferences(prefs);
+      showPreferencesStatus("");
+    } catch (error) {
+      showPreferencesStatus(`保存发布设置失败：${error}`);
+    }
+  });
+});
 
 function showStatus(message, state = "") {
   status.textContent = message;
@@ -26,6 +62,7 @@ select.addEventListener("click", async () => {
       row.dataset.path = file.path;
       row.querySelector(".file").textContent = file.path;
       row.querySelector('[name="name"]').value = file.name;
+      row.querySelector('[name="platform"]').value = form.elements.defaultPlatform.value.trim() || "linux-amd64";
       row.querySelector(".remove").addEventListener("click", () => {
         row.remove();
         updateArtifacts();
@@ -83,3 +120,4 @@ form.addEventListener("submit", async (event) => {
 });
 
 updateArtifacts();
+loadPreferences();

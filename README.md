@@ -26,8 +26,13 @@ is a hard error, never a silent skip.
 
 The Wails desktop app can select local files, set each resource's name and
 platform, and publish to a Cupbearer origin. Set tokens in the form or leave
-them blank to use the same environment variables as the CLI. Form values are
-kept in memory for the current session.
+them blank to use the same environment variables as the CLI.
+
+Grail remembers the origin, project, channel, default platform, and builder
+in `grail/preferences.json` under the OS user configuration directory (for
+example, `~/.config/grail/preferences.json` on Linux). Changes are saved when
+you leave a preference field. Tokens, version, commit, release lineage, and
+selected files are entered per session.
 
 Build and launch from the repository root on Linux with GTK 3 and WebKitGTK 4.1
 development packages installed:

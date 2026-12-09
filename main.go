@@ -90,10 +90,14 @@ type publishInput struct {
 	SameContent    bool            `json:"sameContent"`
 }
 
+func validOrigin(rawURL string) bool {
+	endpoint, err := url.Parse(rawURL)
+	return err == nil && endpoint.Host != "" && (endpoint.Scheme == "https" || endpoint.Scheme == "http") &&
+		endpoint.User == nil && endpoint.RawQuery == "" && endpoint.Fragment == ""
+}
+
 func publish(ctx context.Context, input publishInput, token, readToken string, transport http.RoundTripper) (string, error) {
-	endpoint, err := url.Parse(input.BaseURL)
-	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") ||
-		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+	if !validOrigin(input.BaseURL) {
 		return "", fmt.Errorf("--base-url must be an HTTP(S) origin URL")
 	}
 	if token == "" || input.Project == "" || input.Channel == "" || input.Version == "" || len(input.Resources) == 0 {
