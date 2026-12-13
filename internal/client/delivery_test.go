@@ -23,6 +23,11 @@ func submitRequest() model.SubmitDeliveryRequest {
 	}
 }
 
+// deliveryEnvelope 是原站提交交付后回给的签名信封（负载含服务端分配的 seq、issuer）。
+const deliveryEnvelope = `{"payload":{"delivery_id":"ci-abc","seq":7,"issuer":"origin","issued_at":"2026-12-14T00:00:00Z",` +
+	`"environment":"production","services":[],"migrations":[],"constraints":{}},` +
+	`"signature":{"key_id":"origin-key","alg":"ed25519","value":"c3Jj"}}`
+
 func TestSubmitDeliverySendsManifestWithoutServerFields(t *testing.T) {
 	var body map[string]json.RawMessage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,16 +42,23 @@ func TestSubmitDeliverySendsManifestWithoutServerFields(t *testing.T) {
 			t.Errorf("decode request: %v", err)
 		}
 		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"delivery_id":"ci-abc","seq":7,"issuer":"origin","service_count":1,"env_revision":"deadbeef"}`)
+		io.WriteString(w, deliveryEnvelope)
 	}))
 	defer server.Close()
 
-	status, summary, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
+	status, envelope, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	if status != http.StatusCreated || summary.Seq != 7 || summary.Issuer != "origin" || summary.ServiceCount != 1 {
-		t.Fatalf("unexpected receipt: %d %+v", status, summary)
+	if status != http.StatusCreated || envelope.Signature.KeyID != "origin-key" {
+		t.Fatalf("unexpected receipt status/signature: %d %+v", status, envelope.Signature)
+	}
+	var manifest model.DeliveryManifest
+	if err := json.Unmarshal(envelope.Payload, &manifest); err != nil {
+		t.Fatalf("decode envelope payload: %v", err)
+	}
+	if manifest.DeliveryID != "ci-abc" || manifest.Seq != 7 || manifest.Issuer != "origin" {
+		t.Fatalf("unexpected signed manifest: %+v", manifest)
 	}
 	if _, ok := body["seq"]; ok {
 		t.Fatalf("request must not carry the server-assigned seq: %v", body)
@@ -62,13 +74,13 @@ func TestSubmitDeliverySendsManifestWithoutServerFields(t *testing.T) {
 func TestSubmitDeliveryAcceptsIdenticalRetry(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"delivery_id":"ci-abc","seq":7}`)
+		io.WriteString(w, deliveryEnvelope)
 	}))
 	defer server.Close()
 
-	status, summary, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
-	if err != nil || status != http.StatusOK || summary.DeliveryID != "ci-abc" {
-		t.Fatalf("identical retry must succeed: %d %+v %v", status, summary, err)
+	status, envelope, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
+	if err != nil || status != http.StatusOK || envelope == nil {
+		t.Fatalf("identical retry must succeed: %d %+v %v", status, envelope, err)
 	}
 }
 
@@ -85,16 +97,21 @@ func TestSubmitDeliveryRejectsConflictingContent(t *testing.T) {
 	}
 }
 
-func TestSubmitDeliveryRejectsForeignReceipt(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"delivery_id":"ci-other"}`)
-	}))
-	defer server.Close()
-
-	_, _, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
-	if err == nil || !strings.Contains(err.Error(), "ci-other") {
-		t.Fatalf("expected a receipt mismatch error, got %v", err)
+func TestSubmitDeliveryRequiresSignedReceipt(t *testing.T) {
+	for _, body := range []string{
+		``,
+		`{"delivery_id":"ci-abc","seq":7}`,
+		`{"payload":{"delivery_id":"ci-abc"},"signature":{"key_id":"","alg":"","value":""}}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, body)
+		}))
+		_, _, err := New(server.URL).WithBearer("publish-token").SubmitDelivery(t.Context(), submitRequest())
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), "unsigned") {
+			t.Fatalf("an unsigned delivery receipt %q must fail explicitly, got %v", body, err)
+		}
 	}
 }
 

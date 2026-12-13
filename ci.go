@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -143,7 +144,12 @@ func executeCI(ctx context.Context, opts *ciOptions, transport http.RoundTripper
 		return err
 	}
 	if opts.DeliveryID != "" {
-		return queryDelivery(ctx, opts, env, transport, out)
+		// 查询既有交付同样只信钉住的根公钥验过的信封，先取锚点再发请求。
+		root, err := rootAnchor(opts.Environment, env)
+		if err != nil {
+			return err
+		}
+		return queryDelivery(ctx, opts, env, root, transport, out)
 	}
 	names, err := cfg.resolveSelection(opts.Project, opts.Group)
 	if err != nil {
@@ -164,6 +170,15 @@ func executeCI(ctx context.Context, opts *ciOptions, transport http.RoundTripper
 		}
 		if os.Getenv("CUPBEARER_DEPLOY_TOKEN") == "" {
 			return fmt.Errorf("set CUPBEARER_DEPLOY_TOKEN for --wait")
+		}
+	}
+
+	// 交付记录必须由本地钉住的原站根公钥验签；没有锚点就在动手前失败，
+	// 绝不先上传再发现无法验证回执。
+	var root ed25519.PublicKey
+	if deliver {
+		if root, err = rootAnchor(opts.Environment, env); err != nil {
+			return err
 		}
 	}
 
@@ -220,7 +235,7 @@ func executeCI(ctx context.Context, opts *ciOptions, transport http.RoundTripper
 	case modeBuild:
 		return buildOnly(ctx, cfg, names, pins, out)
 	}
-	return publishAndDeliver(ctx, opts, cfg, env, names, pins, manifestPin, selected, publishToken, readToken, transport, out)
+	return publishAndDeliver(ctx, opts, cfg, env, names, pins, manifestPin, selected, root, publishToken, readToken, transport, out)
 }
 
 // dirtyInputs 列出工作区有未提交改动的输入（项目仓库与环境清单）。
@@ -274,7 +289,7 @@ func buildOnly(ctx context.Context, cfg *deliveryConfig, names []string, pins ma
 }
 
 func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig, env *environmentConfig, names []string,
-	pins map[string]repoPin, manifestPin envManifestPin, selected map[string]artifactConfig,
+	pins map[string]repoPin, manifestPin envManifestPin, selected map[string]artifactConfig, root ed25519.PublicKey,
 	publishToken, readToken string, transport http.RoundTripper, out io.Writer) error {
 	publishCl := client.New(*env.GrailBaseURL).WithBearer(publishToken)
 	publishCl.HTTP.Transport = transport
@@ -369,7 +384,7 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 	if err != nil {
 		return err
 	}
-	status, summary, err := submitDelivery(ctx, publishCl, manifest)
+	status, signed, err := submitDelivery(ctx, publishCl, manifest, root)
 	if err != nil {
 		return err
 	}
@@ -377,8 +392,9 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 	if status == http.StatusOK {
 		outcome = "identical retry accepted"
 	}
+	// seq、issuer 只取自验签通过的负载，不取本地推导的内容。
 	progressf(out, "delivery %s submitted (%s) seq %d issuer %s services %d env revision %s\n",
-		manifest.DeliveryID, outcome, summary.Seq, summary.Issuer, len(manifest.Services), manifest.EnvManifest.Revision)
+		signed.DeliveryID, outcome, signed.Seq, signed.Issuer, len(manifest.Services), manifest.EnvManifest.Revision)
 	if opts.Wait {
 		return followDeploy(ctx, opts, env, manifest.DeliveryID, transport, out)
 	}
@@ -449,7 +465,7 @@ func findRef(refs []artifactRef, resource, platform string) (artifactRef, bool) 
 }
 
 // queryDelivery 按 --delivery-id 查询已提交的交付版本（可继续 --wait）。
-func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig, transport http.RoundTripper, out io.Writer) error {
+func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig, root ed25519.PublicKey, transport http.RoundTripper, out io.Writer) error {
 	if !deliveryIDPattern.MatchString(opts.DeliveryID) {
 		return fmt.Errorf("invalid --delivery-id %q, expected [A-Za-z0-9._-]{1,128}", opts.DeliveryID)
 	}
@@ -470,7 +486,7 @@ func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig,
 	}
 	cl := client.New(*env.GrailBaseURL).WithBearer(readToken)
 	cl.HTTP.Transport = transport
-	manifest, err := describeDelivery(ctx, cl, opts.DeliveryID)
+	manifest, err := describeDelivery(ctx, cl, opts.DeliveryID, root)
 	if err != nil {
 		return err
 	}

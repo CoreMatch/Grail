@@ -106,7 +106,8 @@ type SubmitDeliveryRequest struct {
 	Constraints DeliveryConstraints `json:"constraints"`
 }
 
-// DeliverySummary 是交付版本的摘要视图（列表与提交响应共用）。
+// DeliverySummary 是交付版本的摘要视图（GET /v1/deliveries 列表元素）。
+// 提交与按 ID 查询的响应是签名信封，不是这个摘要：见 grail ci 的验签流程。
 type DeliverySummary struct {
 	DeliveryID   string `json:"delivery_id"`
 	Seq          int64  `json:"seq"`

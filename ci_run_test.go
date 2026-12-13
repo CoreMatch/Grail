@@ -26,6 +26,34 @@ type workspace struct {
 	orderLog string
 }
 
+// addEnvLine 往 delivery.yaml 的 production 环境段插一行（保持在 env_manifest 之前）。
+func (w *workspace) addEnvLine(t *testing.T, line string) {
+	t.Helper()
+	raw, err := os.ReadFile(w.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(raw), "    env_manifest:", line+"    env_manifest:", 1)
+	if updated == string(raw) {
+		t.Fatal("delivery.yaml has no environment block to extend")
+	}
+	if err := os.WriteFile(w.config, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pinAnchor 把原站根公钥钉进 delivery.yaml。
+func (w *workspace) pinAnchor(t *testing.T, key string) {
+	t.Helper()
+	w.addEnvLine(t, "    root_public_key: "+key+"\n")
+}
+
+// setEnvPlatform 声明本环境的部署平台（多产物项目按平台挑选交付产物）。
+func (w *workspace) setEnvPlatform(t *testing.T, platform string) {
+	t.Helper()
+	w.addEnvLine(t, "    platform: "+platform+"\n")
+}
+
 // newWorkspace 在临时目录里建好各项目仓库、环境仓与 delivery.yaml。
 func newWorkspace(t *testing.T, projects []testProject) *workspace {
 	t.Helper()
@@ -212,6 +240,13 @@ func TestCIRunPublishesAndSubmitsDelivery(t *testing.T) {
 	if !strings.Contains(out, "published") || !strings.Contains(out, submit.DeliveryID) {
 		t.Fatalf("the summary must show the status and the delivery id:\n%s", out)
 	}
+	// seq、issuer 只能来自验签通过的原站负载，本地推导不出这两个字段。
+	if !strings.Contains(out, submit.DeliveryID+" submitted (created) seq 1 issuer origin") {
+		t.Fatalf("the report must quote the verified receipt:\n%s", out)
+	}
+	if signed, ok := origin.manifest(submit.DeliveryID); !ok || signed.Seq != 1 || signed.Issuer != "origin" {
+		t.Fatalf("the origin must have signed a delivery %s with its identity fields: %+v %t", submit.DeliveryID, signed, ok)
+	}
 }
 
 func TestCIRunSkipsPublishedIdentityButStillDelivers(t *testing.T) {
@@ -237,6 +272,102 @@ func TestCIRunSkipsPublishedIdentityButStillDelivers(t *testing.T) {
 	}
 	if submits[1].Services[0].Artifact.Version != publishes[0].Version {
 		t.Fatalf("the delivery must reuse the signed artifact: %+v", submits[1].Services[0].Artifact)
+	}
+}
+
+// TestCIRunRejectsUnsignedDelivery 原站回裸清单（无签名信封）时绝不接受交付。
+func TestCIRunRejectsUnsignedDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	origin.unsignedDeliveries = true
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "unsigned") {
+		t.Fatalf("an unsigned delivery must fail loudly, got %v\n%s", err, out)
+	}
+}
+
+// TestCIRunRejectsTamperedDelivery 签名对不上负载（记录被改写）必须显式失败。
+func TestCIRunRejectsTamperedDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	origin.tamperedDeliveries = true
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "pinned Grail root key") {
+		t.Fatalf("a tampered delivery must fail verification, got %v\n%s", err, out)
+	}
+}
+
+// TestCIRunRejectsForeignDelivery 信封由别的密钥签发（锚点对不上）同样不可信。
+func TestCIRunRejectsForeignDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	origin.foreignDeliveries = true
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "pinned Grail root key") {
+		t.Fatalf("a delivery signed by another key must fail verification, got %v\n%s", err, out)
+	}
+	// 原站确实收下了，但本地不认这份回执。
+	if _, _, _, submits := origin.snapshot(); len(submits) != 1 {
+		t.Fatalf("the delivery was not submitted as expected: %v", submits)
+	}
+}
+
+// TestCIRunQueryVerifiesEnvelope --delivery-id 读回来的信封也必须验签。
+func TestCIRunQueryVerifiesEnvelope(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	if _, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	_, _, _, submits := origin.snapshot()
+	id := submits[0].DeliveryID
+
+	origin.tamperedDeliveries = true
+	out, err := runCITest(t, w, origin, "--delivery-id", id)
+	if err == nil || !strings.Contains(err.Error(), "pinned Grail root key") {
+		t.Fatalf("a tampered delivery record must not be reported as trusted: %v\n%s", err, out)
+	}
+}
+
+// TestCIRunRequiresRootAnchor 没有钉住根公钥就不消费交付记录，而且要在动手前失败。
+func TestCIRunRequiresRootAnchor(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	t.Setenv(rootPublicKeyEnv, "")
+
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), rootPublicKeyEnv) {
+		t.Fatalf("submitting without a pinned anchor must fail, got %v\n%s", err, out)
+	}
+	if calls, uploads, publishes, submits := origin.snapshot(); len(calls)+len(uploads)+len(publishes)+len(submits) != 0 {
+		t.Fatalf("a missing anchor must fail before touching the origin: %v %v %v %v", calls, uploads, publishes, submits)
+	}
+	if _, err := runCITest(t, w, origin, "--delivery-id", "ci-abc"); err == nil ||
+		!strings.Contains(err.Error(), rootPublicKeyEnv) {
+		t.Fatalf("querying without a pinned anchor must fail, got %v", err)
+	}
+	// 不消费交付记录的三种模式不需要锚点。
+	for _, args := range [][]string{{"--validate-only"}, {"--build-only"}, {"--no-submit-delivery"}} {
+		if out, err := runCITest(t, w, origin, append([]string{"--project", "hrpauth"}, args...)...); err != nil {
+			t.Fatalf("%v must work without an anchor: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// TestCIRunAcceptsPinnedAnchor 锚点也可以钉在 delivery.yaml 里（公开的签名密钥）。
+func TestCIRunAcceptsPinnedAnchor(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	w.pinAnchor(t, origin.anchor())
+	t.Setenv(rootPublicKeyEnv, "")
+	if out, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("the file-pinned anchor must be honoured: %v\n%s", err, out)
+	}
+
+	w.pinAnchor(t, "AAAA")
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "root_public_key") {
+		t.Fatalf("a malformed pinned anchor must fail, got %v\n%s", err, out)
 	}
 }
 

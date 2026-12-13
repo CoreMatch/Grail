@@ -1,8 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"Grail/internal/model"
+	"Grail/internal/signing"
 )
 
 // fakeOrigin 是原站的内存替身：blob、发布、解析与交付版本都记录在内存里，
@@ -24,7 +26,7 @@ type fakeOrigin struct {
 	uploads    []string
 	publishes  []model.PublishRequest
 	submits    []model.SubmitDeliveryRequest
-	deliveries map[string]model.SubmitDeliveryRequest
+	deliveries map[string]deliveryRecord
 	calls      []string
 
 	// resolveStatus 非 0 时，解析请求一律返回该状态（模拟远端故障）。
@@ -33,15 +35,54 @@ type fakeOrigin struct {
 	readBackStatus int
 	// submitStatus 非 0 时，提交交付版本返回该状态。
 	submitStatus int
+
+	// rootPub/rootPriv 是本原站的签名密钥；newFakeOrigin 把公钥钉成测试的信任锚。
+	rootPub  ed25519.PublicKey
+	rootPriv ed25519.PrivateKey
+	// unsignedDeliveries 为真时，交付响应只是裸清单，没有签名信封。
+	unsignedDeliveries bool
+	// foreignDeliveries 为真时，交付信封由另一把密钥签发（锚点对不上）。
+	foreignDeliveries bool
+	// tamperedDeliveries 为真时，签名后的负载被改写（签名与内容不再匹配）。
+	tamperedDeliveries bool
+	foreignPriv        ed25519.PrivateKey
+}
+
+// deliveryRecord 是原站签收的一次交付：请求内容、签发的清单与签名信封。
+type deliveryRecord struct {
+	request  model.SubmitDeliveryRequest
+	manifest model.DeliveryManifest
+	envelope *model.Envelope
 }
 
 func newFakeOrigin(t *testing.T) *fakeOrigin {
-	return &fakeOrigin{
-		t:          t,
-		versions:   map[string]model.ResolveResponse{},
-		blobs:      map[string][]byte{},
-		deliveries: map[string]model.SubmitDeliveryRequest{},
+	pub, priv, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate origin root key: %v", err)
 	}
+	_, foreignPriv, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate foreign root key: %v", err)
+	}
+	f := &fakeOrigin{
+		t:           t,
+		versions:    map[string]model.ResolveResponse{},
+		blobs:       map[string][]byte{},
+		deliveries:  map[string]deliveryRecord{},
+		rootPub:     pub,
+		rootPriv:    priv,
+		foreignPriv: foreignPriv,
+	}
+	// 消费交付记录需要信任锚：默认把本原站的公钥钉进环境变量。
+	t.Setenv(rootPublicKeyEnv, signing.EncodeKey(pub))
+	return f
+}
+
+// anchor 返回钉住用的锚点公钥（base64），测试据此写进 delivery.yaml。
+func (f *fakeOrigin) anchor() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return signing.EncodeKey(f.rootPub)
 }
 
 func respond(req *http.Request, status int, payload string) *http.Response {
@@ -114,12 +155,12 @@ func (f *fakeOrigin) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		f.submits = append(f.submits, body)
 		status := f.submitStatus
+		record, seen := f.deliveries[body.DeliveryID]
 		if status == 0 {
 			// 与线上契约一致：同一 ID 的相同内容是幂等重试（200），
 			// 同一 ID 的不同内容是冲突（409），否则新建（201）。
-			previous, seen := f.deliveries[body.DeliveryID]
 			switch {
-			case seen && reflect.DeepEqual(previous, body):
+			case seen && reflect.DeepEqual(record.request, body):
 				status = http.StatusOK
 			case seen:
 				status = http.StatusConflict
@@ -130,30 +171,84 @@ func (f *fakeOrigin) RoundTrip(req *http.Request) (*http.Response, error) {
 		if status == http.StatusConflict {
 			return respond(req, status, `{"error":"delivery_id already used with different content"}`), nil
 		}
-		if _, seen := f.deliveries[body.DeliveryID]; !seen {
-			f.deliveries[body.DeliveryID] = body
+		if !seen {
+			record = f.issueDelivery(body)
+			f.deliveries[body.DeliveryID] = record
 		}
-		payload := fmt.Sprintf(`{"delivery_id":%q,"seq":%d,"issuer":"origin","issued_at":%q,"environment":%q,"service_count":%d,"env_revision":%q}`,
-			body.DeliveryID, len(f.deliveries), body.IssuedAt, body.Environment, len(body.Services), body.EnvManifest.Revision)
-		return respond(req, status, payload), nil
+		return respond(req, status, f.deliveryBody(record)), nil
 
 	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/v1/deliveries/"):
 		id := strings.TrimPrefix(req.URL.Path, "/v1/deliveries/")
-		body, ok := f.deliveries[id]
+		record, ok := f.deliveries[id]
 		if !ok {
 			return respond(req, http.StatusNotFound, `{"error":"unknown delivery"}`), nil
 		}
-		manifest, _ := json.Marshal(model.DeliveryManifest{
-			DeliveryID: id, Seq: 1, Issuer: "origin", IssuedAt: body.IssuedAt, Environment: body.Environment,
-			EnvManifest: body.EnvManifest, Services: body.Services, Migrations: body.Migrations, Constraints: body.Constraints,
-		})
-		envelope, _ := json.Marshal(model.Envelope{
-			Payload: manifest, Signature: model.Signature{KeyID: "k1", Alg: "ed25519", Value: "signature"},
-		})
-		return respond(req, http.StatusOK, string(envelope)), nil
+		return respond(req, http.StatusOK, f.deliveryBody(record)), nil
 	}
 	f.t.Errorf("unexpected request: %s %s", req.Method, req.URL)
 	return respond(req, http.StatusNotImplemented, `{}`), nil
+}
+
+// issueDelivery 按原站语义签收交付：分配 seq、issuer，再对清单签发签名信封。
+func (f *fakeOrigin) issueDelivery(body model.SubmitDeliveryRequest) deliveryRecord {
+	manifest := model.DeliveryManifest{
+		DeliveryID:  body.DeliveryID,
+		Seq:         int64(len(f.deliveries) + 1),
+		Issuer:      "origin",
+		IssuedAt:    body.IssuedAt,
+		Environment: body.Environment,
+		EnvManifest: body.EnvManifest,
+		Services:    body.Services,
+		Migrations:  body.Migrations,
+		Constraints: body.Constraints,
+	}
+	key := f.rootPriv
+	if f.foreignDeliveries {
+		key = f.foreignPriv
+	}
+	envelope, err := signing.SignEnvelope(&manifest, "origin-root", key)
+	if err != nil {
+		f.t.Fatalf("sign delivery envelope: %v", err)
+	}
+	return deliveryRecord{request: body, manifest: manifest, envelope: envelope}
+}
+
+// deliveryBody 序列化交付响应。unsignedDeliveries 模拟只回裸清单的原站，
+// tamperedDeliveries 在签发后改写负载（签名与内容不再匹配）。
+func (f *fakeOrigin) deliveryBody(record deliveryRecord) string {
+	envelope := record.envelope
+	if f.tamperedDeliveries {
+		tampered := *envelope
+		tampered.Payload = bytes.Replace(envelope.Payload, []byte(`"digest":"sha256:`), []byte(`"digest":"sha000:`), 1)
+		envelope = &tampered
+	}
+	if f.unsignedDeliveries {
+		return string(envelope.Payload)
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		f.t.Fatalf("encode delivery envelope: %v", err)
+	}
+	return string(raw)
+}
+
+// manifest 返回原站签收的交付清单（含分配的 seq、issuer）。
+func (f *fakeOrigin) manifest(deliveryID string) (model.DeliveryManifest, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	record, ok := f.deliveries[deliveryID]
+	return record.manifest, ok
+}
+
+// lastManifest 返回原站签收的最后一个交付清单。
+func (f *fakeOrigin) lastManifest() (model.DeliveryManifest, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.submits) == 0 {
+		return model.DeliveryManifest{}, false
+	}
+	record, ok := f.deliveries[f.submits[len(f.submits)-1].DeliveryID]
+	return record.manifest, ok
 }
 
 func versionPath(path string) (string, string, bool) {

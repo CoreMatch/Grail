@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"Grail/internal/signing"
 )
 
 // delivery.yaml 是交付配置的单一事实源：项目声明构建配方与运行需求，
@@ -99,6 +101,10 @@ type environmentConfig struct {
 	CupbearerBaseURL string  `yaml:"cupbearer_base_url"`
 	EnvManifest      *string `yaml:"env_manifest"`
 	Platform         string  `yaml:"platform"`
+	// RootPublicKey 是本环境原站的根公钥（base64 的 ed25519 公钥，32 字节）：
+	// 交付记录必须先用它验签才被信任。它是公开的签名密钥、不是秘密，但环境变量
+	// GRAIL_ROOT_PUBLIC_KEY 优先，便于运行者集中钉住同一把锚点。
+	RootPublicKey string `yaml:"root_public_key"`
 }
 
 // loadDeliveryConfig 读取并严格解析交付配置，返回配置、配置文件所在目录
@@ -412,6 +418,12 @@ func (c *deliveryConfig) validateEnvironment(name string, env *environmentConfig
 	if env.EnvManifest == nil || *env.EnvManifest == "" {
 		if deliver {
 			v.addf("%s.env_manifest is required when submitting a delivery", path)
+		}
+	}
+	// 信任锚可以是文件里钉住的公钥（公开的签名密钥），格式错了要早报。
+	if env.RootPublicKey != "" {
+		if _, err := signing.DecodePublicKey(env.RootPublicKey); err != nil {
+			v.addf("%s.root_public_key is not a pinned Grail root public key: %s", path, err)
 		}
 	}
 }
