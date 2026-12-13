@@ -22,6 +22,168 @@ same commit. Pass `--force` to publish anyway. The resolve uses
 `GRAIL_READ_TOKEN` (falling back to `GRAIL_PUBLISH_TOKEN`); a failed resolve
 is a hard error, never a silent skip.
 
+## grail ci（交付入口）
+
+`grail ci` 由一份 `delivery.yaml` 驱动「固定输入 → 检查/构建 → 发布 → 提交交付版本」，
+用于取代工作区里的发布脚本。原有的标志位发布方式（`grail --project …`）保持不变。
+
+```sh
+grail ci --config delivery.yaml --environment production --project hrpauth
+grail ci --config delivery.yaml --environment production --group backend --wait
+grail ci --config delivery.yaml --environment production --delivery-id ci-… --wait
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `--config` | 交付配置文件，必填 |
+| `--environment` | 目标环境名，必填，取自配置 |
+| `--project` / `--group` | 单个项目或项目组，只能给一个；选中项连同其传递依赖一起交付 |
+| `--validate-only` | 只解析并校验配置与 Git 输入，不构建、不上传 |
+| `--build-only` | 只运行检查与构建，保留本地产物，不访问远端 |
+| `--publish` | 默认行为：检查、构建、上传、发布并提交交付版本 |
+| `--no-submit-delivery` | 只发布、不提交交付（库、资产等没有部署目标的项目） |
+| `--force` | 显式重跑：身份已发布也重新构建并发布新版本；允许从脏工作区发布 |
+| `--delivery-id` | 不构建不提交，按 ID 查询或接续等待已有交付 |
+| `--wait` | 提交后轮询部署状态直到终态，报告结果与所需人工动作 |
+
+令牌只从环境变量读取，秘密不进配置文件：
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `GRAIL_PUBLISH_TOKEN` | 上传产物、请求签发版本、提交交付版本 |
+| `GRAIL_READ_TOKEN` | 查询已发布构建身份、回读签名清单、查询交付版本（缺省回退到发布令牌） |
+| `CUPBEARER_DEPLOY_TOKEN` | `--wait` 轮询部署状态（`X-Deploy-Token`） |
+
+### 执行流程
+
+1. **固定输入**：每个参与仓库的 HEAD 提交（`git -C <repo> rev-parse HEAD`）、工作区是否脏、
+   写进清单的仓库名（未声明 `git_repo` 时从 `origin` 远端推导），环境清单的摘要与所属仓库修订，
+   以及交付配置文件本身的摘要，全部先打印再使用。工作区脏（含未跟踪文件）会明确报出并阻止发布，
+   `--force` 才放行，且版本号带 `-dirty`。
+2. **构建身份**：对（提交、脏标记、目标项目与渠道、检查/构建命令、环境、平台、产物映射）取规范 JSON 摘要，
+   版本号为 `ci-<提交前12位>-<身份前12位>`。构建前按该版本号查询原站：已发布且覆盖全部声明产物、
+   未被 yank 或宽限，就报告 `skipped` 并引用现有版本与摘要，不重编译不上传；查询失败是显式错误，
+   不会被当成「无变更」。拓扑字段（期望配置、迁移、约束、依赖）不进身份，只改拓扑时复用已签发产物并形成新交付。
+3. **检查与构建**：按 `depends_on` 拓扑顺序（依赖在前、同层按项目名字典序）执行；命令用 `sh -c` 在仓库目录运行，
+   环境为进程环境叠加配置声明值（声明值覆盖同名进程变量）。检查失败记为 `check-failed` 且不构建；
+   构建失败或声明的产物未生成都显式报错。检查失败同时阻止该产物的发布，以及任何依赖它的交付。
+4. **发布**：上传 blob、请求签发版本（来源记录 `builder=grail-ci`、提交、构建时间），随后回读签名清单，
+   取真实摘要与大小。交付清单引用的每个产物都必须确认已发布，缺一个就报出缺哪个并**不提交**。
+5. **提交交付版本**：组装并 `POST /v1/deliveries`；`--wait` 时轮询部署 API 到终态。失败时错误信息带交付 ID，
+   可用 `--delivery-id` 接续查询。
+
+输出是逐项目汇总表（`skipped` / `check-failed` / `build-failed` / `built` / `published` / `validated` / `error`）、
+交付 ID 与部署状态（最终状态、生效版本、回滚结果、所需人工动作）。任何失败都以非零退出码结束。
+
+### delivery.yaml
+
+```yaml
+projects:
+  hrpauth:
+    repo: ../hrpauth/Armorial-Core        # 相对配置文件所在目录
+    git_repo: CoreMatch/Armorial-Core     # 可省略：缺省从 origin 远端推导
+    service_id: hrpauth-core
+    grail_project: hrpauth
+    channel: release
+    build:
+      check: ["go vet ./..."]             # 可省略：空表示不跑检查
+      build: ["go build -o dist/hrpauth ."]
+      env: {CGO_ENABLED: "0", GOOS: linux, GOARCH: amd64}
+      platforms: [linux-amd64]
+      artifacts:
+        - {resource: hrpauth, path: dist/hrpauth, platform: linux-amd64}
+    depends_on: []
+    desired:
+      manager: aapanel
+      install_root: /www/wwwroot/armorial/hrpauth
+      work_dir: ""
+      binary_name: hrpauth
+      panel_name: hrpauth
+      ports: [{name: http, port: 2778}]
+      domains: [auth.example]
+      health: {kind: http, target: /healthz, expect_status: 200}
+      config_refs: []
+    migrations: []
+    constraints:
+      baseline: ""
+      change_scope: [binary]
+      required_capabilities: [read, stop, start]
+      verification: []
+      approval_required: false
+groups:
+  backend: [hrpauth, haygg]
+environments:
+  production:
+    grail_base_url: https://artifacts.example.com
+    cupbearer_base_url: https://deploy.example.com   # 不部署时可留空或省略
+    env_manifest: deploy/production.yaml             # 环境清单文件，须位于某个 git 检出内
+    platform: linux-amd64                            # 可省略：项目声明多个产物时必填
+```
+
+校验是严格的，不会静默补默认值：
+
+- 未知字段、重复键、多文档、类型不符在解析期直接报错。
+- 必填：`repo`、`service_id`（全局唯一）、`grail_project`、`channel`、`build`（`build` 命令、`platforms`、`artifacts` 非空；
+  产物的 `resource`/`path`/`platform` 必填，平台必须在 `platforms` 内声明，且每个平台都要有产物）。
+- 提交交付时另需：`desired`（`manager`/`install_root`/`binary_name`/`panel_name`/`health{kind,target,expect_status}`）、
+  `constraints`（`change_scope`、`required_capabilities` 非空，`approval_required` 必须显式声明）、环境的 `env_manifest`。
+  `--no-submit-delivery` 与 `--delivery-id` 模式不要求这些拓扑字段。
+- `depends_on` 只能引用已声明的项目，不得自引用、不得重复、不得成环；`groups` 的成员必须存在。
+- `environments.*.grail_base_url`（以及非空的 `cupbearer_base_url`）必须是 HTTP(S) origin。
+
+交付清单相关约定：
+
+- 选中项 = `--project`/`--group` 指定的项目及其全部传递依赖；依赖方的产物必须同批可用，所以依赖也进交付。
+- 每个服务只引用一个产物：环境声明 `platform` 时取该平台的产物，未声明时要求项目只声明一个产物。
+- `desired.depends_on` 写依赖项目的 `service_id`；`desired.panel_name` 写进清单的服务 `panel_name`。
+- 迁移按依赖顺序拼接；约束按依赖顺序去重合并，`approval_required` 任一为真即为真，`baseline` 必须唯一（冲突报错）。
+- 交付 ID 由提交内容（含 `issued_at`）推导：同一请求重试是幂等的（原站返回 200），内容不同则 ID 不同。
+
+### 线上契约
+
+交付版本（原站签发，字段名与顺序即规范 JSON）：
+
+```
+POST /v1/deliveries                      Authorization: Bearer <发布令牌>，仅原站
+  body = DeliveryManifest 去掉服务端分配的 seq 与 issuer
+  201 新建 | 200 同一 delivery_id 的相同内容重试 | 409 同一 delivery_id 不同内容
+GET  /v1/deliveries?since=<cursor>&limit=<n>
+  -> {"deliveries":[{delivery_id,seq,issuer,issued_at,environment,service_count,env_revision}],"cursor":"…"}
+GET  /v1/deliveries/{delivery_id}
+  -> {"payload":<DeliveryManifest JSON 原文>,"signature":{key_id,alg,value}}
+```
+
+```json
+{
+  "delivery_id": "ci-…", "seq": 0, "issuer": "", "issued_at": "2026-12-14T01:02:03Z",
+  "environment": "production",
+  "env_manifest": {"path": "deploy/production.yaml", "revision": "<git sha>", "digest": "sha256:<64hex>"},
+  "services": [{
+    "service_id": "hrpauth-core", "git_repo": "CoreMatch/Armorial-Core", "panel_name": "hrpauth", "commit": "<git sha>",
+    "artifact": {"project": "hrpauth", "channel": "release", "version": "ci-…", "platform": "linux-amd64",
+                 "resource": "hrpauth", "digest": "sha256:<64hex>", "size": 1024},
+    "desired": {"manager": "aapanel", "install_root": "/www/wwwroot/armorial/hrpauth", "work_dir": "",
+                "binary_name": "hrpauth", "ports": [{"name": "http", "port": 2778}], "domains": ["auth.example"],
+                "depends_on": [], "health": {"kind": "http", "target": "/healthz", "expect_status": 200},
+                "config_refs": []}
+  }],
+  "migrations": [{"kind": "rename", "from": ["old"], "to": ["new"], "preconditions": [], "cutover": [],
+                  "retire_when": "", "data_handling": "", "recovery": ""}],
+  "constraints": {"baseline": "", "change_scope": ["binary"], "required_capabilities": ["read", "stop", "start"],
+                  "verification": [], "approval_required": false}
+}
+```
+
+产物上传与发布沿用既有接口：`POST /v1/blobs`（`X-Grail-Digest`）、`POST /v1/projects/{project}/channels/{channel}/versions`，
+读取用 `GET …/resolve?version=<版本号>`。契约的权威来源是 MC-Contract 的 `docs/api/openapi/grail.yaml`。
+
+部署状态（`--wait`）：`GET <cupbearer_base_url>/api/v1/deploy/deliveries/{id}`，带 `X-Deploy-Token`。
+客户端读取 `state`（或 `status`）、`effective_versions[{service_id,version,digest,outcome}]`、
+`rollback{performed,state,detail}`、`manual_action`、`detail`；缺 `state` 视为契约不符并报错。
+终态：`done|succeeded|success|applied|completed`、`failed|error`、`rolled_back`、`rejected|blocked`、
+`cancelled|canceled`、`awaiting_approval|pending_approval`（等待批准只能靠人，报告为所需人工动作）；
+其余状态继续轮询，超时报错并给出交付 ID。只有成功应用才以零退出码结束。
+
 ## Desktop app
 
 The Wails desktop app covers every CLI flag and adds the surrounding workflow:
