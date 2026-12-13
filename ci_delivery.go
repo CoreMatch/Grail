@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,16 +10,22 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"Grail/internal/client"
 	"Grail/internal/model"
+	"Grail/internal/signing"
 )
 
 // deliveryIDPattern 是交付标识的线上约束：[A-Za-z0-9._-]{1,128}。
 var deliveryIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// rootPublicKeyEnv 是本地钉住的原站根公钥（base64 ed25519）；CI 侧优先用它，
+// 这样同一份 delivery.yaml 可以指向不同原站而信任锚仍由运行者掌控。
+const rootPublicKeyEnv = "GRAIL_ROOT_PUBLIC_KEY"
 
 // deliveryInput 是组装交付清单所需的全部固定输入。
 type deliveryInput struct {
@@ -27,8 +34,10 @@ type deliveryInput struct {
 	Names       []string // 拓扑序的项目名
 	Projects    map[string]*projectConfig
 	Pins        map[string]repoPin
-	Artifacts   map[string]artifactRef
-	Now         time.Time
+	// Artifacts 按声明顺序给出每个项目已签发的交付产物，首个是可执行产物；
+	// 缺任何一个产物都不组装清单（见 ci.go 的引用收集）。
+	Artifacts map[string][]artifactRef
+	Now       time.Time
 }
 
 // assembleDelivery 组装交付清单：服务按依赖顺序排列，产物取已签发的真实摘要，
@@ -52,10 +61,13 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 		if !ok {
 			return manifest, fmt.Errorf("project %q has no pinned repository", name)
 		}
-		artifact, ok := in.Artifacts[name]
-		if !ok {
+		refs, ok := in.Artifacts[name]
+		if !ok || len(refs) == 0 {
 			return manifest, fmt.Errorf("project %q has no published artifact", name)
 		}
+		// 声明顺序的首个产物是可执行产物（沿用 artifact 字段），其余是同一服务
+		// 交付的附属产物（如前端归档）。
+		artifact := refs[0]
 		desired := project.Desired
 		if desired == nil {
 			return manifest, fmt.Errorf("project %q declares no desired state", name)
@@ -65,10 +77,7 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 			GitRepo:   pin.GitRepo,
 			PanelName: *desired.PanelName,
 			Commit:    pin.Commit,
-			Artifact: model.DeliveryArtifact{
-				Project: artifact.Project, Channel: artifact.Channel, Version: artifact.Version,
-				Platform: artifact.Platform, Resource: artifact.Resource, Digest: artifact.Digest, Size: artifact.Size,
-			},
+			Artifact:  deliveryArtifact(artifact),
 			Desired: model.DesiredState{
 				Manager: *desired.Manager, InstallRoot: *desired.InstallRoot, WorkDir: desired.WorkDir,
 				BinaryName: *desired.BinaryName,
@@ -80,6 +89,15 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 				},
 				ConfigRefs: append([]string{}, desired.ConfigRefs...),
 			},
+		}
+		if len(refs) > 1 {
+			// 多产物服务把全部产物引用写进清单：附属产物也必须是已签发、可寻址的
+			// 产物，而不是靠部署方口头约定。单产物服务保持旧形状（只有 artifact），
+			// 清单字节与交付 ID 不变。
+			service.Artifacts = make([]model.DeliveryArtifact, 0, len(refs))
+			for _, ref := range refs {
+				service.Artifacts = append(service.Artifacts, deliveryArtifact(ref))
+			}
 		}
 		for _, port := range desired.Ports {
 			service.Desired.Ports = append(service.Desired.Ports, model.DeliveryPort{Name: *port.Name, Port: *port.Port})
@@ -165,6 +183,14 @@ func appendUnique(values []string, extra ...string) []string {
 	return values
 }
 
+// deliveryArtifact 把已签发产物的引用还原成清单里的产物坐标。
+func deliveryArtifact(ref artifactRef) model.DeliveryArtifact {
+	return model.DeliveryArtifact{
+		Project: ref.Project, Channel: ref.Channel, Version: ref.Version,
+		Platform: ref.Platform, Resource: ref.Resource, Digest: ref.Digest, Size: ref.Size,
+	}
+}
+
 // submitRequest 把交付清单转成提交请求体：去掉服务端分配的 seq 与 issuer。
 func submitRequest(manifest model.DeliveryManifest) model.SubmitDeliveryRequest {
 	return model.SubmitDeliveryRequest{
@@ -191,27 +217,71 @@ func newDeliveryID(req model.SubmitDeliveryRequest) string {
 	return "ci-" + hex.EncodeToString(sum[:])[:40]
 }
 
-// submitDelivery 提交交付清单，返回状态码（201 新建 / 200 幂等重试）与回执。
-func submitDelivery(ctx context.Context, cl *client.Client, manifest model.DeliveryManifest) (int, model.DeliverySummary, error) {
-	status, summary, err := cl.SubmitDelivery(ctx, submitRequest(manifest))
-	if err != nil {
-		return status, summary, fmt.Errorf("submit delivery %s: %w", manifest.DeliveryID, err)
+// rootAnchor 取出本地钉住的原站根公钥：环境变量 GRAIL_ROOT_PUBLIC_KEY 优先，
+// 其次 environments.<env>.root_public_key。两者都没有即报错——没有信任锚，
+// 原站回来的签名就无从验证，交付记录一律不可信。
+func rootAnchor(environment string, env *environmentConfig) (ed25519.PublicKey, error) {
+	if pinned := os.Getenv(rootPublicKeyEnv); pinned != "" {
+		key, err := signing.DecodePublicKey(pinned)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rootPublicKeyEnv, err)
+		}
+		return key, nil
 	}
-	return status, summary, nil
+	if env != nil && env.RootPublicKey != "" {
+		key, err := signing.DecodePublicKey(env.RootPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("environments.%s.root_public_key: %w", environment, err)
+		}
+		return key, nil
+	}
+	return nil, fmt.Errorf("no pinned Grail root public key: set %s or environments.%s.root_public_key "+
+		"(delivery records are only trusted after their envelope verifies against it)", rootPublicKeyEnv, environment)
 }
 
-// describeDelivery 读取已提交交付版本的签名信封并解析负载。
-func describeDelivery(ctx context.Context, cl *client.Client, deliveryID string) (model.DeliveryManifest, error) {
+// verifyDeliveryEnvelope 用钉住的根公钥校验原站签发的交付信封并取出清单负载。
+// 未签名、非本锚点签发、负载被篡改、交付 ID 不符一律显式报错；验签通过的字节
+// 才是唯一被信任的负载（绝不使用本地未验证的副本）。
+func verifyDeliveryEnvelope(envelope *model.Envelope, root ed25519.PublicKey, wantID string) (model.DeliveryManifest, error) {
 	var manifest model.DeliveryManifest
+	if len(root) != ed25519.PublicKeySize {
+		return manifest, fmt.Errorf("delivery %s: no pinned root public key to verify against", wantID)
+	}
+	if envelope == nil || len(envelope.Payload) == 0 {
+		return manifest, fmt.Errorf("origin returned an unsigned or empty delivery envelope for %s", wantID)
+	}
+	if err := signing.VerifyEnvelope(envelope, root, &manifest); err != nil {
+		return manifest, fmt.Errorf("delivery %s is not a valid signature of the pinned Grail root key: %w", wantID, err)
+	}
+	if manifest.DeliveryID != wantID {
+		return manifest, fmt.Errorf("origin signed delivery %q, expected %q", manifest.DeliveryID, wantID)
+	}
+	return manifest, nil
+}
+
+// submitDelivery 提交交付清单，并用钉住的根公钥校验原站回给的签名信封；
+// 返回状态码（201 新建 / 200 幂等重试）与原站签署的交付清单（含 seq、issuer）。
+func submitDelivery(ctx context.Context, cl *client.Client, manifest model.DeliveryManifest, root ed25519.PublicKey) (int, model.DeliveryManifest, error) {
+	status, envelope, err := cl.SubmitDelivery(ctx, submitRequest(manifest))
+	if err != nil {
+		return status, model.DeliveryManifest{}, fmt.Errorf("submit delivery %s: %w", manifest.DeliveryID, err)
+	}
+	signed, err := verifyDeliveryEnvelope(envelope, root, manifest.DeliveryID)
+	if err != nil {
+		return status, model.DeliveryManifest{}, err
+	}
+	return status, signed, nil
+}
+
+// describeDelivery 读取已提交交付版本的签名信封，验签后返回负载。
+func describeDelivery(ctx context.Context, cl *client.Client, deliveryID string, root ed25519.PublicKey) (model.DeliveryManifest, error) {
 	envelope, err := cl.GetDelivery(ctx, deliveryID)
 	if err != nil {
-		return manifest, fmt.Errorf("query delivery %s: %w", deliveryID, err)
+		return model.DeliveryManifest{}, fmt.Errorf("query delivery %s: %w", deliveryID, err)
 	}
-	if err := json.Unmarshal(envelope.Payload, &manifest); err != nil {
-		return manifest, fmt.Errorf("decode delivery %s payload: %w", deliveryID, err)
-	}
-	if manifest.DeliveryID != deliveryID {
-		return manifest, fmt.Errorf("origin returned delivery %q, expected %q", manifest.DeliveryID, deliveryID)
+	manifest, err := verifyDeliveryEnvelope(envelope, root, deliveryID)
+	if err != nil {
+		return model.DeliveryManifest{}, err
 	}
 	return manifest, nil
 }

@@ -50,13 +50,17 @@ type DesiredState struct {
 
 // DeliveryService 是交付中的一个服务：构建来源、产物与期望配置。
 // 服务 ID 与 Git 仓名、面板显示名分别记录。
+// Artifact 是可执行产物（旧契约的单产物字段，消费方仍在读）；Artifacts 按声明
+// 顺序给出该服务交付的全部产物（可执行产物 + 前端归档等附属产物），首个即
+// Artifact。只有一个产物时省略该数组，单产物服务的清单与交付 ID 逐字节不变。
 type DeliveryService struct {
-	ServiceID string           `json:"service_id"`
-	GitRepo   string           `json:"git_repo"`
-	PanelName string           `json:"panel_name"`
-	Commit    string           `json:"commit"`
-	Artifact  DeliveryArtifact `json:"artifact"`
-	Desired   DesiredState     `json:"desired"`
+	ServiceID string             `json:"service_id"`
+	GitRepo   string             `json:"git_repo"`
+	PanelName string             `json:"panel_name"`
+	Commit    string             `json:"commit"`
+	Artifact  DeliveryArtifact   `json:"artifact"`
+	Artifacts []DeliveryArtifact `json:"artifacts,omitempty"`
+	Desired   DesiredState       `json:"desired"`
 }
 
 // DeliveryMigration 是跨仓拓扑迁移意图。
@@ -106,7 +110,8 @@ type SubmitDeliveryRequest struct {
 	Constraints DeliveryConstraints `json:"constraints"`
 }
 
-// DeliverySummary 是交付版本的摘要视图（列表与提交响应共用）。
+// DeliverySummary 是交付版本的摘要视图（GET /v1/deliveries 列表元素）。
+// 提交与按 ID 查询的响应是签名信封，不是这个摘要：见 grail ci 的验签流程。
 type DeliverySummary struct {
 	DeliveryID   string `json:"delivery_id"`
 	Seq          int64  `json:"seq"`

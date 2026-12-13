@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,7 +11,102 @@ import (
 	"time"
 
 	"Grail/internal/model"
+	"Grail/internal/signing"
 )
+
+func TestVerifyDeliveryEnvelope(t *testing.T) {
+	rootPub, rootPriv, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate root key: %v", err)
+	}
+	_, foreignPriv, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate foreign key: %v", err)
+	}
+	manifest := model.DeliveryManifest{
+		DeliveryID: "ci-1", Seq: 3, Issuer: "origin", Environment: "production",
+		Services: []model.DeliveryService{{ServiceID: "hrpauth-core"}},
+	}
+	signed, err := signing.SignEnvelope(&manifest, "origin-root", rootPriv)
+	if err != nil {
+		t.Fatalf("sign envelope: %v", err)
+	}
+
+	// 锚点签发的信封：验签通过，负载里的服务端字段才是可信回执。
+	got, err := verifyDeliveryEnvelope(signed, rootPub, "ci-1")
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if got.Seq != 3 || got.Issuer != "origin" {
+		t.Fatalf("verified payload lost server fields: %+v", got)
+	}
+
+	tampered := *signed
+	tampered.Payload = bytes.Replace(signed.Payload, []byte(`"ci-1"`), []byte(`"ci-2"`), 1)
+	foreign, err := signing.SignEnvelope(&manifest, "origin-root", foreignPriv)
+	if err != nil {
+		t.Fatalf("sign foreign envelope: %v", err)
+	}
+	cases := map[string]struct {
+		envelope *model.Envelope
+		root     []byte
+		wantID   string
+	}{
+		"tampered payload":     {&tampered, rootPub, "ci-1"},
+		"foreign root key":     {foreign, rootPub, "ci-1"},
+		"unsigned envelope":    {&model.Envelope{Payload: append([]byte{}, signed.Payload...)}, rootPub, "ci-1"},
+		"empty envelope":       {&model.Envelope{}, rootPub, "ci-1"},
+		"nil envelope":         {nil, rootPub, "ci-1"},
+		"delivery id mismatch": {signed, rootPub, "ci-other"},
+		"no pinned anchor":     {signed, nil, "ci-1"},
+	}
+	for name, tc := range cases {
+		if _, err := verifyDeliveryEnvelope(tc.envelope, tc.root, tc.wantID); err == nil {
+			t.Fatalf("%s must fail loudly, got a verified manifest", name)
+		}
+	}
+}
+
+func TestRootAnchorPrefersEnvironmentVariable(t *testing.T) {
+	env := &environmentConfig{EnvManifest: strPtr("env.yaml")}
+	// 没有锚点：显式报错，指出两个来源。
+	t.Setenv(rootPublicKeyEnv, "")
+	if _, err := rootAnchor("production", env); err == nil ||
+		!strings.Contains(err.Error(), rootPublicKeyEnv) || !strings.Contains(err.Error(), "production.root_public_key") {
+		t.Fatalf("a missing anchor must name both sources, got %v", err)
+	}
+
+	filePub, _, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate file key: %v", err)
+	}
+	env.RootPublicKey = signing.EncodeKey(filePub)
+	// 只在文件里钉住也能取到锚点。
+	fromFile, err := rootAnchor("production", env)
+	if err != nil || !bytes.Equal(fromFile, filePub) {
+		t.Fatalf("the file anchor must be honoured: %v %x", err, fromFile)
+	}
+	// 环境变量优先（运行者覆盖文件里的锚点）。
+	envPub, _, err := signing.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate env key: %v", err)
+	}
+	t.Setenv(rootPublicKeyEnv, signing.EncodeKey(envPub))
+	fromEnv, err := rootAnchor("production", env)
+	if err != nil || !bytes.Equal(fromEnv, envPub) {
+		t.Fatalf("the environment anchor must win: %v %x", err, fromEnv)
+	}
+	// 锚点格式错误要显式失败，不能静默忽略。
+	t.Setenv(rootPublicKeyEnv, "not-base64")
+	if _, err := rootAnchor("production", env); err == nil {
+		t.Fatal("a malformed anchor must fail")
+	}
+	t.Setenv(rootPublicKeyEnv, "")
+	env.RootPublicKey = "AAAA"
+	if _, err := rootAnchor("production", env); err == nil {
+		t.Fatal("a malformed file anchor must fail")
+	}
+}
 
 func deliveryFixture(t *testing.T) deliveryInput {
 	t.Helper()
@@ -36,15 +132,15 @@ func deliveryFixture(t *testing.T) deliveryInput {
 			"hrpauth": {Commit: strings.Repeat("1", 40), GitRepo: "CoreMatch/Armorial-Core"},
 			"haygg":   {Commit: strings.Repeat("2", 40), GitRepo: "CoreMatch/HRPAuth-Yggdrasil-API"},
 		},
-		Artifacts: map[string]artifactRef{
-			"hrpauth": {
+		Artifacts: map[string][]artifactRef{
+			"hrpauth": {{
 				Project: "hrpauth", Channel: "release", Version: "ci-111111111111-aaaaaaaaaaaa",
 				Platform: "linux-amd64", Resource: "hrpauth", Digest: "sha256:" + strings.Repeat("a", 64), Size: 1024,
-			},
-			"haygg": {
+			}},
+			"haygg": {{
 				Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
 				Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("b", 64), Size: 2048,
-			},
+			}},
 		},
 		Now: mustTime("2026-12-14T01:02:03Z"),
 	}
@@ -111,10 +207,10 @@ func TestDeliveryIDIsContentDerivedAndRetryable(t *testing.T) {
 		t.Fatalf("delivery id %q violates the wire pattern", first.DeliveryID)
 	}
 	changed := deliveryFixture(t)
-	changed.Artifacts["haygg"] = artifactRef{
+	changed.Artifacts["haygg"] = []artifactRef{{
 		Project: "haygg", Channel: "release", Version: "ci-222222222222-cccccccccccc",
 		Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("d", 64), Size: 2048,
-	}
+	}}
 	other, err := assembleDelivery(changed)
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
@@ -130,6 +226,58 @@ func TestAssembleDeliveryRequiresEveryArtifact(t *testing.T) {
 	_, err := assembleDelivery(in)
 	if err == nil || !strings.Contains(err.Error(), `project "haygg" has no published artifact`) {
 		t.Fatalf("a missing artifact must block assembly, got %v", err)
+	}
+}
+
+func TestAssembleDeliveryReferencesEveryArtifact(t *testing.T) {
+	single, err := assembleDelivery(deliveryFixture(t))
+	if err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	plain, err := json.Marshal(single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 单产物服务保持旧形状：不写 artifacts 键，清单字节与交付 ID 不变。
+	if strings.Contains(string(plain), `"artifacts"`) {
+		t.Fatalf("a single-artifact service must keep the old shape: %s", plain)
+	}
+
+	in := deliveryFixture(t)
+	in.Artifacts["haygg"] = []artifactRef{
+		{Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
+			Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("b", 64), Size: 2048},
+		{Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
+			Platform: "linux-amd64", Resource: "haygg-web", Digest: "sha256:" + strings.Repeat("e", 64), Size: 4096},
+	}
+	manifest, err := assembleDelivery(in)
+	if err != nil {
+		t.Fatalf("assemble a multi-artifact service: %v", err)
+	}
+	service := manifest.Services[1]
+	if len(service.Artifacts) != 2 {
+		t.Fatalf("every declared artifact must be referenced: %+v", service.Artifacts)
+	}
+	if service.Artifacts[0].Resource != "haygg" || service.Artifacts[1].Resource != "haygg-web" {
+		t.Fatalf("the artifacts keep the declaration order: %+v", service.Artifacts)
+	}
+	if service.Artifact != service.Artifacts[0] {
+		t.Fatalf("the first artifact is the executable one: %+v vs %+v", service.Artifact, service.Artifacts[0])
+	}
+	signed, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"artifacts":[{"project":"haygg","channel":"release","version":"ci-222222222222-bbbbbbbbbbbb","platform":"linux-amd64","resource":"haygg"`; !strings.Contains(string(signed), want) {
+		t.Fatalf("the artifact array must be the contract shape:\n got %s\nwant %s", signed, want)
+	}
+	if manifest.DeliveryID == single.DeliveryID {
+		t.Fatal("extra artifacts change the delivery content and therefore its id")
+	}
+
+	in.Artifacts["haygg"] = nil
+	if _, err := assembleDelivery(in); err == nil || !strings.Contains(err.Error(), `project "haygg" has no published artifact`) {
+		t.Fatalf("an empty artifact list must block assembly, got %v", err)
 	}
 }
 

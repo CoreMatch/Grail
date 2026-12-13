@@ -16,37 +16,38 @@ import (
 // SubmitDelivery 提交交付版本（POST /v1/deliveries）。
 // 201（新建）与 200（同一 delivery_id 的相同内容重试）都视为成功；
 // 409（同一 delivery_id、不同内容）及其它状态码显式报错。
-// 返回提交结果的状态码与原站回执摘要。
-func (c *Client) SubmitDelivery(ctx context.Context, req model.SubmitDeliveryRequest) (int, model.DeliverySummary, error) {
+// 返回状态码与原站签发的签名信封（负载是交付清单，含服务端分配的 seq、issuer）；
+// 信封是否可信由调用方用本地钉住的原站根公钥验签决定，缺签名一律显式报错。
+func (c *Client) SubmitDelivery(ctx context.Context, req model.SubmitDeliveryRequest) (int, *model.Envelope, error) {
 	data, err := json.Marshal(req)
 	if err != nil {
-		return 0, model.DeliverySummary{}, err
+		return 0, nil, err
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	resp, err := c.Do(ctx, http.MethodPost, "/v1/deliveries", nil, strings.NewReader(string(data)), headers)
 	if err != nil {
-		return 0, model.DeliverySummary{}, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, model.DeliverySummary{}, errorFromResponse(resp)
+		return resp.StatusCode, nil, errorFromResponse(resp)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return resp.StatusCode, model.DeliverySummary{}, err
+		return resp.StatusCode, nil, err
 	}
-	var summary model.DeliverySummary
+	var envelope model.Envelope
 	if len(strings.TrimSpace(string(body))) > 0 {
-		if err := json.Unmarshal(body, &summary); err != nil {
-			return resp.StatusCode, model.DeliverySummary{}, fmt.Errorf("decode delivery receipt: %w", err)
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			return resp.StatusCode, nil, fmt.Errorf("decode delivery receipt: %w", err)
 		}
 	}
-	if summary.DeliveryID != "" && summary.DeliveryID != req.DeliveryID {
-		return resp.StatusCode, model.DeliverySummary{}, fmt.Errorf("origin confirmed delivery %q, expected %q", summary.DeliveryID, req.DeliveryID)
+	if len(envelope.Payload) == 0 || envelope.Signature.Alg == "" ||
+		envelope.Signature.KeyID == "" || envelope.Signature.Value == "" {
+		return resp.StatusCode, nil, fmt.Errorf("origin returned an unsigned delivery receipt for %s", req.DeliveryID)
 	}
-	summary.DeliveryID = req.DeliveryID
-	return resp.StatusCode, summary, nil
+	return resp.StatusCode, &envelope, nil
 }
 
 // ListDeliveries 拉取交付版本列表（GET /v1/deliveries）。

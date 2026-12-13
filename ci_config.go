@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"Grail/internal/signing"
 )
 
 // delivery.yaml 是交付配置的单一事实源：项目声明构建配方与运行需求，
@@ -99,6 +101,10 @@ type environmentConfig struct {
 	CupbearerBaseURL string  `yaml:"cupbearer_base_url"`
 	EnvManifest      *string `yaml:"env_manifest"`
 	Platform         string  `yaml:"platform"`
+	// RootPublicKey 是本环境原站的根公钥（base64 的 ed25519 公钥，32 字节）：
+	// 交付记录必须先用它验签才被信任。它是公开的签名密钥、不是秘密，但环境变量
+	// GRAIL_ROOT_PUBLIC_KEY 优先，便于运行者集中钉住同一把锚点。
+	RootPublicKey string `yaml:"root_public_key"`
 }
 
 // loadDeliveryConfig 读取并严格解析交付配置，返回配置、配置文件所在目录
@@ -414,6 +420,12 @@ func (c *deliveryConfig) validateEnvironment(name string, env *environmentConfig
 			v.addf("%s.env_manifest is required when submitting a delivery", path)
 		}
 	}
+	// 信任锚可以是文件里钉住的公钥（公开的签名密钥），格式错了要早报。
+	if env.RootPublicKey != "" {
+		if _, err := signing.DecodePublicKey(env.RootPublicKey); err != nil {
+			v.addf("%s.root_public_key is not a pinned Grail root public key: %s", path, err)
+		}
+	}
 }
 
 // dependencyCycle 返回首个依赖环（项目名序列）；无环时返回 nil。
@@ -560,25 +572,30 @@ func topoOrder(projects map[string]*projectConfig, selected map[string]bool) ([]
 	return order, nil
 }
 
-// artifactFor 返回项目在指定平台上的产物声明；平台为空时要求项目只声明
-// 一个产物（交付清单每个服务只能引用一个产物，平台选择必须显式）。
-func (p *projectConfig) artifactFor(platform string) (artifactConfig, error) {
+// artifactsFor 返回项目在指定平台上交付的全部产物声明，顺序即交付清单里的
+// 引用顺序，首个是可执行产物（binary）。平台为空时要求项目只声明一个产物：
+// 多产物项目必须显式声明环境平台，"随便挑一个"不是交付语义。
+func (p *projectConfig) artifactsFor(platform string) ([]artifactConfig, error) {
 	if p.Build == nil {
-		return artifactConfig{}, fmt.Errorf("build is not declared")
+		return nil, fmt.Errorf("build is not declared")
 	}
 	if platform == "" {
 		if len(p.Build.Artifacts) != 1 {
-			return artifactConfig{}, fmt.Errorf("declares %d artifacts; set environments.<env>.platform to pick the deployable one",
+			return nil, fmt.Errorf("declares %d artifacts; set environments.<env>.platform to pick the deployable ones",
 				len(p.Build.Artifacts))
 		}
-		return p.Build.Artifacts[0], nil
+		return []artifactConfig{p.Build.Artifacts[0]}, nil
 	}
+	var declared []artifactConfig
 	for _, artifact := range p.Build.Artifacts {
 		if artifact.Platform != nil && *artifact.Platform == platform {
-			return artifact, nil
+			declared = append(declared, artifact)
 		}
 	}
-	return artifactConfig{}, fmt.Errorf("declares no artifact for platform %q", platform)
+	if len(declared) == 0 {
+		return nil, fmt.Errorf("declares no artifact for platform %q", platform)
+	}
+	return declared, nil
 }
 
 // configErrors 汇总配置校验错误，一次性报出全部问题。

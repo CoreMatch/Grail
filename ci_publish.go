@@ -61,7 +61,7 @@ func reusableArtifacts(resolved *model.ResolveResponse, project, channel string,
 }
 
 // publishProject 上传全部产物并请求原站签发版本，随后回读签名清单取真实摘要：
-// 交付引用的每个产物都必须确认已发布。
+// 交付引用的每个产物都必须确认已发布，且与本地构建的摘要、大小逐项一致。
 func publishProject(ctx context.Context, cl *client.Client, project, channel, version, commit string, artifacts []builtArtifact, out io.Writer) ([]artifactRef, error) {
 	req := model.PublishRequest{
 		Version: version,
@@ -91,7 +91,32 @@ func publishProject(ctx context.Context, cl *client.Client, project, channel, ve
 	if resolved == nil {
 		return nil, fmt.Errorf("published version %s/%s/%s cannot be read back", project, channel, version)
 	}
-	return reusableArtifacts(resolved, project, channel, declaredFrom(artifacts))
+	refs, err := reusableArtifacts(resolved, project, channel, declaredFrom(artifacts))
+	if err != nil {
+		return nil, err
+	}
+	return refs, verifyPublished(artifacts, refs, project, channel, version)
+}
+
+// verifyPublished 逐项比对本地构建产物与原站回读的已签发产物：交付清单引用的
+// 必须就是刚构建的这份东西，摘要或大小不符（漏发、被改写、指到旧资源）一律失败。
+func verifyPublished(artifacts []builtArtifact, refs []artifactRef, project, channel, version string) error {
+	local := make(map[string]builtArtifact, len(artifacts))
+	for _, artifact := range artifacts {
+		local[artifact.Resource+"/"+artifact.Platform] = artifact
+	}
+	for _, ref := range refs {
+		built, ok := local[ref.Resource+"/"+ref.Platform]
+		if !ok {
+			return fmt.Errorf("published version %s/%s/%s references %s on %s which was not built",
+				project, channel, version, ref.Resource, ref.Platform)
+		}
+		if ref.Digest != built.Digest || ref.Size != built.Size {
+			return fmt.Errorf("published artifact %s on %s differs from the local build: origin %s (%d bytes), local %s (%d bytes)",
+				ref.Resource, ref.Platform, ref.Digest, ref.Size, built.Digest, built.Size)
+		}
+	}
+	return nil
 }
 
 // declaredFrom 把刚构建的产物还原为声明形态，供发布后回读校验。
