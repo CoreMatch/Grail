@@ -34,8 +34,10 @@ type deliveryInput struct {
 	Names       []string // 拓扑序的项目名
 	Projects    map[string]*projectConfig
 	Pins        map[string]repoPin
-	Artifacts   map[string]artifactRef
-	Now         time.Time
+	// Artifacts 按声明顺序给出每个项目已签发的交付产物，首个是可执行产物；
+	// 缺任何一个产物都不组装清单（见 ci.go 的引用收集）。
+	Artifacts map[string][]artifactRef
+	Now       time.Time
 }
 
 // assembleDelivery 组装交付清单：服务按依赖顺序排列，产物取已签发的真实摘要，
@@ -59,10 +61,13 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 		if !ok {
 			return manifest, fmt.Errorf("project %q has no pinned repository", name)
 		}
-		artifact, ok := in.Artifacts[name]
-		if !ok {
+		refs, ok := in.Artifacts[name]
+		if !ok || len(refs) == 0 {
 			return manifest, fmt.Errorf("project %q has no published artifact", name)
 		}
+		// 声明顺序的首个产物是可执行产物（沿用 artifact 字段），其余是同一服务
+		// 交付的附属产物（如前端归档）。
+		artifact := refs[0]
 		desired := project.Desired
 		if desired == nil {
 			return manifest, fmt.Errorf("project %q declares no desired state", name)
@@ -72,10 +77,7 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 			GitRepo:   pin.GitRepo,
 			PanelName: *desired.PanelName,
 			Commit:    pin.Commit,
-			Artifact: model.DeliveryArtifact{
-				Project: artifact.Project, Channel: artifact.Channel, Version: artifact.Version,
-				Platform: artifact.Platform, Resource: artifact.Resource, Digest: artifact.Digest, Size: artifact.Size,
-			},
+			Artifact:  deliveryArtifact(artifact),
 			Desired: model.DesiredState{
 				Manager: *desired.Manager, InstallRoot: *desired.InstallRoot, WorkDir: desired.WorkDir,
 				BinaryName: *desired.BinaryName,
@@ -87,6 +89,15 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 				},
 				ConfigRefs: append([]string{}, desired.ConfigRefs...),
 			},
+		}
+		if len(refs) > 1 {
+			// 多产物服务把全部产物引用写进清单：附属产物也必须是已签发、可寻址的
+			// 产物，而不是靠部署方口头约定。单产物服务保持旧形状（只有 artifact），
+			// 清单字节与交付 ID 不变。
+			service.Artifacts = make([]model.DeliveryArtifact, 0, len(refs))
+			for _, ref := range refs {
+				service.Artifacts = append(service.Artifacts, deliveryArtifact(ref))
+			}
 		}
 		for _, port := range desired.Ports {
 			service.Desired.Ports = append(service.Desired.Ports, model.DeliveryPort{Name: *port.Name, Port: *port.Port})
@@ -170,6 +181,14 @@ func appendUnique(values []string, extra ...string) []string {
 		}
 	}
 	return values
+}
+
+// deliveryArtifact 把已签发产物的引用还原成清单里的产物坐标。
+func deliveryArtifact(ref artifactRef) model.DeliveryArtifact {
+	return model.DeliveryArtifact{
+		Project: ref.Project, Channel: ref.Channel, Version: ref.Version,
+		Platform: ref.Platform, Resource: ref.Resource, Digest: ref.Digest, Size: ref.Size,
+	}
 }
 
 // submitRequest 把交付清单转成提交请求体：去掉服务端分配的 seq 与 issuer。

@@ -253,26 +253,34 @@ func TestTopoOrderIsDeterministicAcrossTies(t *testing.T) {
 	}
 }
 
-func TestArtifactForPlatform(t *testing.T) {
+func TestArtifactsForPlatform(t *testing.T) {
 	project := &projectConfig{Build: &buildConfig{Artifacts: []artifactConfig{
 		{Resource: strPtr("app"), Path: strPtr("dist/app"), Platform: strPtr("linux-amd64")},
+		{Resource: strPtr("app-web"), Path: strPtr("dist/web.tar"), Platform: strPtr("linux-amd64")},
 		{Resource: strPtr("app"), Path: strPtr("dist/app.exe"), Platform: strPtr("windows-amd64")},
 	}}}
-	if _, err := project.artifactFor(""); err == nil {
+	if _, err := project.artifactsFor(""); err == nil {
 		t.Fatal("an ambiguous artifact set must not be defaulted")
 	}
-	artifact, err := project.artifactFor("windows-amd64")
-	if err != nil || *artifact.Path != "dist/app.exe" {
-		t.Fatalf("unexpected artifact: %+v %v", artifact, err)
+	declared, err := project.artifactsFor("linux-amd64")
+	if err != nil || len(declared) != 2 || *declared[0].Resource != "app" || *declared[1].Resource != "app-web" {
+		t.Fatalf("a platform must select every declared artifact, in order: %+v %v", declared, err)
 	}
-	if _, err := project.artifactFor("darwin-arm64"); err == nil {
+	windows, err := project.artifactsFor("windows-amd64")
+	if err != nil || len(windows) != 1 || *windows[0].Path != "dist/app.exe" {
+		t.Fatalf("unexpected artifacts for windows-amd64: %+v %v", windows, err)
+	}
+	if _, err := project.artifactsFor("darwin-arm64"); err == nil {
 		t.Fatal("an undeclared platform must fail")
 	}
 	single := &projectConfig{Build: &buildConfig{Artifacts: []artifactConfig{
 		{Resource: strPtr("app"), Path: strPtr("dist/app"), Platform: strPtr("linux-amd64")},
 	}}}
-	if artifact, err := single.artifactFor(""); err != nil || *artifact.Resource != "app" {
-		t.Fatalf("a single artifact needs no platform selection: %+v %v", artifact, err)
+	if artifacts, err := single.artifactsFor(""); err != nil || len(artifacts) != 1 || *artifacts[0].Resource != "app" {
+		t.Fatalf("a single artifact needs no platform selection: %+v %v", artifacts, err)
+	}
+	if _, err := (&projectConfig{}).artifactsFor("linux-amd64"); err == nil {
+		t.Fatal("a project without a build recipe must fail")
 	}
 }
 

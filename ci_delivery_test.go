@@ -132,15 +132,15 @@ func deliveryFixture(t *testing.T) deliveryInput {
 			"hrpauth": {Commit: strings.Repeat("1", 40), GitRepo: "CoreMatch/Armorial-Core"},
 			"haygg":   {Commit: strings.Repeat("2", 40), GitRepo: "CoreMatch/HRPAuth-Yggdrasil-API"},
 		},
-		Artifacts: map[string]artifactRef{
-			"hrpauth": {
+		Artifacts: map[string][]artifactRef{
+			"hrpauth": {{
 				Project: "hrpauth", Channel: "release", Version: "ci-111111111111-aaaaaaaaaaaa",
 				Platform: "linux-amd64", Resource: "hrpauth", Digest: "sha256:" + strings.Repeat("a", 64), Size: 1024,
-			},
-			"haygg": {
+			}},
+			"haygg": {{
 				Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
 				Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("b", 64), Size: 2048,
-			},
+			}},
 		},
 		Now: mustTime("2026-12-14T01:02:03Z"),
 	}
@@ -207,10 +207,10 @@ func TestDeliveryIDIsContentDerivedAndRetryable(t *testing.T) {
 		t.Fatalf("delivery id %q violates the wire pattern", first.DeliveryID)
 	}
 	changed := deliveryFixture(t)
-	changed.Artifacts["haygg"] = artifactRef{
+	changed.Artifacts["haygg"] = []artifactRef{{
 		Project: "haygg", Channel: "release", Version: "ci-222222222222-cccccccccccc",
 		Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("d", 64), Size: 2048,
-	}
+	}}
 	other, err := assembleDelivery(changed)
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
@@ -226,6 +226,58 @@ func TestAssembleDeliveryRequiresEveryArtifact(t *testing.T) {
 	_, err := assembleDelivery(in)
 	if err == nil || !strings.Contains(err.Error(), `project "haygg" has no published artifact`) {
 		t.Fatalf("a missing artifact must block assembly, got %v", err)
+	}
+}
+
+func TestAssembleDeliveryReferencesEveryArtifact(t *testing.T) {
+	single, err := assembleDelivery(deliveryFixture(t))
+	if err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	plain, err := json.Marshal(single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 单产物服务保持旧形状：不写 artifacts 键，清单字节与交付 ID 不变。
+	if strings.Contains(string(plain), `"artifacts"`) {
+		t.Fatalf("a single-artifact service must keep the old shape: %s", plain)
+	}
+
+	in := deliveryFixture(t)
+	in.Artifacts["haygg"] = []artifactRef{
+		{Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
+			Platform: "linux-amd64", Resource: "haygg", Digest: "sha256:" + strings.Repeat("b", 64), Size: 2048},
+		{Project: "haygg", Channel: "release", Version: "ci-222222222222-bbbbbbbbbbbb",
+			Platform: "linux-amd64", Resource: "haygg-web", Digest: "sha256:" + strings.Repeat("e", 64), Size: 4096},
+	}
+	manifest, err := assembleDelivery(in)
+	if err != nil {
+		t.Fatalf("assemble a multi-artifact service: %v", err)
+	}
+	service := manifest.Services[1]
+	if len(service.Artifacts) != 2 {
+		t.Fatalf("every declared artifact must be referenced: %+v", service.Artifacts)
+	}
+	if service.Artifacts[0].Resource != "haygg" || service.Artifacts[1].Resource != "haygg-web" {
+		t.Fatalf("the artifacts keep the declaration order: %+v", service.Artifacts)
+	}
+	if service.Artifact != service.Artifacts[0] {
+		t.Fatalf("the first artifact is the executable one: %+v vs %+v", service.Artifact, service.Artifacts[0])
+	}
+	signed, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"artifacts":[{"project":"haygg","channel":"release","version":"ci-222222222222-bbbbbbbbbbbb","platform":"linux-amd64","resource":"haygg"`; !strings.Contains(string(signed), want) {
+		t.Fatalf("the artifact array must be the contract shape:\n got %s\nwant %s", signed, want)
+	}
+	if manifest.DeliveryID == single.DeliveryID {
+		t.Fatal("extra artifacts change the delivery content and therefore its id")
+	}
+
+	in.Artifacts["haygg"] = nil
+	if _, err := assembleDelivery(in); err == nil || !strings.Contains(err.Error(), `project "haygg" has no published artifact`) {
+		t.Fatalf("an empty artifact list must block assembly, got %v", err)
 	}
 }
 

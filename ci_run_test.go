@@ -13,11 +13,12 @@ import (
 
 // testProject 描述临时工作区里的一个项目。
 type testProject struct {
-	name      string
-	dependsOn []string
-	check     []string // 缺省为 true
-	content   string   // 产物字节，缺省为 "<name>-binary"
-	dirty     bool
+	name       string
+	dependsOn  []string
+	check      []string // 缺省为 true
+	content    string   // 产物字节，缺省为 "<name>-binary"
+	dirty      bool
+	webArchive string // 同平台的第二个产物（前端归档）的 resource 名
 }
 
 type workspace struct {
@@ -83,11 +84,17 @@ func newWorkspace(t *testing.T, projects []testProject) *workspace {
 		for _, check := range checks {
 			body.WriteString(fmt.Sprintf("        - %q\n", check))
 		}
+		build := fmt.Sprintf("echo %s >> %s && mkdir -p dist && printf %%s %s > dist/%s", project.name, w.orderLog, content, project.name)
+		if project.webArchive != "" {
+			build += fmt.Sprintf(" && printf %%s %s-archive > dist/%s-web", project.name, project.name)
+		}
 		body.WriteString("      build:\n")
-		body.WriteString(fmt.Sprintf("        - %q\n",
-			fmt.Sprintf("echo %s >> %s && mkdir -p dist && printf %%s %s > dist/%s", project.name, w.orderLog, content, project.name)))
+		body.WriteString(fmt.Sprintf("        - %q\n", build))
 		body.WriteString("      platforms: [linux-amd64]\n      artifacts:\n")
 		body.WriteString(fmt.Sprintf("        - resource: %s\n          path: dist/%s\n          platform: linux-amd64\n", project.name, project.name))
+		if project.webArchive != "" {
+			body.WriteString(fmt.Sprintf("        - resource: %s\n          path: dist/%s-web\n          platform: linux-amd64\n", project.webArchive, project.name))
+		}
 		body.WriteString(fmt.Sprintf("    depends_on: [%s]\n", strings.Join(project.dependsOn, ", ")))
 		body.WriteString("    desired:\n      manager: aapanel\n")
 		body.WriteString(fmt.Sprintf("      install_root: /www/wwwroot/%s\n", project.name))
@@ -402,6 +409,74 @@ func TestCIRunTopologyChangeReusesSignedArtifacts(t *testing.T) {
 	if submits[1].Services[0].Desired.InstallRoot != "/www/wwwroot/armorial/hrpauth" {
 		t.Fatalf("the new delivery must carry the new topology: %+v", submits[1].Services[0].Desired)
 	}
+}
+
+func TestCIRunDeliversEveryArtifact(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "cupbearer-webui", webArchive: "web-dist"}})
+	w.setEnvPlatform(t, "linux-amd64")
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "cupbearer-webui")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 2 || len(publishes) != 1 || len(submits) != 1 {
+		t.Fatalf("both artifacts must be uploaded and published once: %d/%d/%d\n%s", len(uploads), len(publishes), len(submits), out)
+	}
+	binary, archive := digestBytes([]byte("cupbearer-webui-binary")), digestBytes([]byte("cupbearer-webui-archive"))
+	if !containsDigest(uploads, binary) || !containsDigest(uploads, archive) {
+		t.Fatalf("the frontend archive must be uploaded with the binary, got %v", uploads)
+	}
+	if len(publishes[0].Resources) != 2 {
+		t.Fatalf("the version must carry both resources, got %+v", publishes[0].Resources)
+	}
+
+	service := submits[0].Services[0]
+	if len(service.Artifacts) != 2 {
+		t.Fatalf("the delivery must reference every artifact, got %+v", service.Artifacts)
+	}
+	if service.Artifact.Resource != "cupbearer-webui" || service.Artifacts[0] != service.Artifact {
+		t.Fatalf("the executable artifact stays first and keeps the artifact field: %+v %+v", service.Artifact, service.Artifacts)
+	}
+	frontend := service.Artifacts[1]
+	if frontend.Resource != "web-dist" || frontend.Digest != archive || frontend.Size != int64(len("cupbearer-webui-archive")) ||
+		frontend.Version != publishes[0].Version || frontend.Platform != "linux-amd64" {
+		t.Fatalf("the archive must be referenced by its issued coordinates: %+v", frontend)
+	}
+	if !strings.Contains(out, submits[0].DeliveryID+" submitted (created) seq 1 issuer origin") {
+		t.Fatalf("the verified delivery must be reported, got\n%s", out)
+	}
+	// 交付记录验签通过后才打印，服务里的多产物形状来自原站签名负载。
+	manifest, ok := origin.manifest(submits[0].DeliveryID)
+	if !ok || len(manifest.Services[0].Artifacts) != 2 {
+		t.Fatalf("the origin must store both artifacts: %+v %v", manifest.Services, ok)
+	}
+}
+
+func TestCIRunMultiArtifactRequiresPlatform(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "cupbearer-webui", webArchive: "web-dist"}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "cupbearer-webui")
+	if err == nil || !strings.Contains(err.Error(), "environments.<env>.platform") {
+		t.Fatalf("an ambiguous artifact set must fail loudly, got %v\n%s", err, out)
+	}
+	if calls, uploads, _, submits := origin.snapshot(); len(calls) != 0 || len(uploads) != 0 || len(submits) != 0 {
+		t.Fatalf("the ambiguity is caught before anything is published: %v", calls)
+	}
+
+	// 只构建不交付时同样不需要挑产物，平台缺省不该拦住本地构建。
+	if out, err := runCITest(t, w, origin, "--project", "cupbearer-webui", "--build-only"); err != nil {
+		t.Fatalf("--build-only must not need a platform: %v\n%s", err, out)
+	}
+}
+
+func containsDigest(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCIRunCheckFailureBlocksDependentDelivery(t *testing.T) {

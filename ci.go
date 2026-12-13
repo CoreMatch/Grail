@@ -252,18 +252,19 @@ func dirtyInputs(names []string, pins map[string]repoPin, manifestPin envManifes
 	return dirty
 }
 
-// deliveryArtifacts 为每个参与交付的项目选定交付清单引用的产物。
-func deliveryArtifacts(cfg *deliveryConfig, platform string, names []string, deliver bool) (map[string]artifactConfig, error) {
-	selected := map[string]artifactConfig{}
+// deliveryArtifacts 为每个参与交付的项目选定交付清单引用的产物：本平台上声明的
+// 全部产物，按声明顺序，首个是可执行产物。
+func deliveryArtifacts(cfg *deliveryConfig, platform string, names []string, deliver bool) (map[string][]artifactConfig, error) {
+	selected := map[string][]artifactConfig{}
 	if !deliver {
 		return selected, nil
 	}
 	for _, name := range names {
-		artifact, err := cfg.Projects[name].artifactFor(platform)
+		declared, err := cfg.Projects[name].artifactsFor(platform)
 		if err != nil {
 			return nil, fmt.Errorf("project %s: %w", name, err)
 		}
-		selected[name] = artifact
+		selected[name] = declared
 	}
 	return selected, nil
 }
@@ -289,7 +290,7 @@ func buildOnly(ctx context.Context, cfg *deliveryConfig, names []string, pins ma
 }
 
 func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig, env *environmentConfig, names []string,
-	pins map[string]repoPin, manifestPin envManifestPin, selected map[string]artifactConfig, root ed25519.PublicKey,
+	pins map[string]repoPin, manifestPin envManifestPin, selected map[string][]artifactConfig, root ed25519.PublicKey,
 	publishToken, readToken string, transport http.RoundTripper, out io.Writer) error {
 	publishCl := client.New(*env.GrailBaseURL).WithBearer(publishToken)
 	publishCl.HTTP.Transport = transport
@@ -360,17 +361,17 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 		return nil
 	}
 
-	// 交付清单引用的每个产物都必须已发布，缺一个就不提交。
-	deliveryRefs := map[string]artifactRef{}
+	// 交付清单引用的每个产物都必须已签发，缺一个就不提交：多产物服务不能退化成
+	// 只引用可执行产物，否则附属产物（前端归档等）就成了无人签发的口头约定。
+	deliveryRefs := map[string][]artifactRef{}
 	var missing []string
 	for _, name := range names {
-		artifact := selected[name]
-		ref, ok := findRef(published[name], *artifact.Resource, *artifact.Platform)
-		if !ok {
-			missing = append(missing, fmt.Sprintf("%s (%s on %s)", name, *artifact.Resource, *artifact.Platform))
+		refs, absent := publishedRefs(published[name], selected[name])
+		if len(absent) > 0 {
+			missing = append(missing, fmt.Sprintf("%s (%s)", name, strings.Join(absent, ", ")))
 			continue
 		}
-		deliveryRefs[name] = ref
+		deliveryRefs[name] = refs
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("delivery not submitted: missing published artifacts: %s%s%s",
@@ -455,13 +456,27 @@ func dependsOn(cfg *deliveryConfig, project, dependency string) bool {
 	return walk(project)
 }
 
-func findRef(refs []artifactRef, resource, platform string) (artifactRef, bool) {
-	for _, ref := range refs {
-		if ref.Resource == resource && ref.Platform == platform {
-			return ref, true
-		}
+// publishedRefs 按声明顺序取出一个项目已签发的全部交付产物，并列出缺失项。
+// published 覆盖该项目构建出的所有平台产物，declared 是本环境要交付的那批。
+func publishedRefs(published []artifactRef, declared []artifactConfig) ([]artifactRef, []string) {
+	index := make(map[string]artifactRef, len(published))
+	for _, ref := range published {
+		index[ref.Resource+"/"+ref.Platform] = ref
 	}
-	return artifactRef{}, false
+	refs := make([]artifactRef, 0, len(declared))
+	var missing []string
+	for _, artifact := range declared {
+		if artifact.Resource == nil || artifact.Platform == nil {
+			continue
+		}
+		ref, ok := index[*artifact.Resource+"/"+*artifact.Platform]
+		if !ok {
+			missing = append(missing, fmt.Sprintf("%s on %s", *artifact.Resource, *artifact.Platform))
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	return refs, missing
 }
 
 // queryDelivery 按 --delivery-id 查询已提交的交付版本（可继续 --wait）。
@@ -495,10 +510,12 @@ func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig,
 	progressf(out, "env manifest %s revision %s digest %s\n",
 		manifest.EnvManifest.Path, manifest.EnvManifest.Revision, manifest.EnvManifest.Digest)
 	for _, service := range manifest.Services {
-		progressf(out, "  %s %s commit %s artifact %s/%s/%s %s %s\n",
-			service.ServiceID, service.GitRepo, service.Commit,
-			service.Artifact.Project, service.Artifact.Channel, service.Artifact.Version,
-			service.Artifact.Resource, service.Artifact.Digest)
+		progressf(out, "  %s %s commit %s\n", service.ServiceID, service.GitRepo, service.Commit)
+		for _, artifact := range serviceArtifacts(service) {
+			progressf(out, "    artifact %s/%s/%s %s %s (%d bytes)\n",
+				artifact.Project, artifact.Channel, artifact.Version,
+				artifact.Resource, artifact.Digest, artifact.Size)
+		}
 	}
 	if opts.Wait {
 		return followDeploy(ctx, opts, env, manifest.DeliveryID, transport, out)
@@ -543,6 +560,15 @@ func describeRefs(refs []artifactRef) string {
 		parts = append(parts, fmt.Sprintf("%s %s %s (%d bytes)", ref.Version, ref.Resource, ref.Digest, ref.Size))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// serviceArtifacts 给出一个服务交付的全部产物：多产物清单用 artifacts[]
+// （首个即可执行产物），单产物清单只有 artifact，两种形状都要能如实展示。
+func serviceArtifacts(service model.DeliveryService) []model.DeliveryArtifact {
+	if len(service.Artifacts) > 0 {
+		return service.Artifacts
+	}
+	return []model.DeliveryArtifact{service.Artifact}
 }
 
 func describeBuilt(artifacts []builtArtifact) string {
