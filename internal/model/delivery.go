@@ -123,40 +123,119 @@ type DeliveryList struct {
 	Cursor     string            `json:"cursor"`
 }
 
-// DeployEffectiveVersion 是部署侧记录的某个服务实际生效的版本。
-type DeployEffectiveVersion struct {
-	ServiceID string `json:"service_id"`
-	Version   string `json:"version"`
-	Digest    string `json:"digest,omitempty"`
-	Outcome   string `json:"outcome,omitempty"`
+// DeployDeliveryState 是部署侧对一次已发现交付的本地处置状态
+// （MC-Contract ha-cupbearer.yaml 1.18.0 的 DeployDeliveryState 枚举）。
+const (
+	DeployStateDiscovered      = "discovered"
+	DeployStateRegistered      = "registered"
+	DeployStatePendingApproval = "pending-approval"
+	DeployStateApproved        = "approved"
+	DeployStateApplying        = "applying"
+	DeployStateApplied         = "applied"
+	DeployStateFailed          = "failed"
+	DeployStateRejected        = "rejected"
+)
+
+// DeployPlanStep 是计划中的一个有序步骤（1.18.0 的 DeployPlanStep）。
+type DeployPlanStep struct {
+	Name           string `json:"name"`
+	Action         string `json:"action"`
+	Target         string `json:"target,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	DetailCode     string `json:"detail_code,omitempty"`
+	Rollbackable   bool   `json:"rollbackable,omitempty"`
+	Downtime       bool   `json:"downtime,omitempty"`
+	Data           bool   `json:"data,omitempty"`
+	ManualRecovery bool   `json:"manual_recovery,omitempty"`
 }
 
-// DeployRollback 是部署失败后的回滚结果。
-type DeployRollback struct {
-	Performed bool   `json:"performed"`
-	State     string `json:"state,omitempty"`
-	Detail    string `json:"detail,omitempty"`
+// DeployDeliveryPlan 是部署侧为一次交付推导出的计划（1.18.0 的 DeployDeliveryPlan）。
+type DeployDeliveryPlan struct {
+	PlanDigest    string           `json:"plan_digest"`
+	Baseline      string           `json:"baseline"`
+	PolicyVersion string           `json:"policy_version"`
+	CreatedAt     string           `json:"created_at,omitempty"`
+	Steps         []DeployPlanStep `json:"steps"`
 }
 
-// DeployDeliveryStatus 是 Cupbearer 部署侧对一次交付的执行记录
-// （GET /api/v1/deploy/deliveries/{id}）。部署侧的契约仍在演进：解码只
-// 取已知字段，state 与 status 两种字段名都接受，缺 state 视为契约不符。
-type DeployDeliveryStatus struct {
-	DeliveryID        string                   `json:"delivery_id"`
-	State             string                   `json:"state"`
-	Status            string                   `json:"status"`
-	Environment       string                   `json:"environment,omitempty"`
-	Detail            string                   `json:"detail,omitempty"`
-	EffectiveVersions []DeployEffectiveVersion `json:"effective_versions"`
-	Rollback          *DeployRollback          `json:"rollback"`
-	ManualAction      string                   `json:"manual_action"`
-	UpdatedAt         string                   `json:"updated_at,omitempty"`
+// DeployDeliveryApproval 是当前计划的批准状态（1.18.0 的 DeployDeliveryApproval）。
+type DeployDeliveryApproval struct {
+	Required   bool   `json:"required"`
+	Approved   bool   `json:"approved"`
+	PlanDigest string `json:"plan_digest,omitempty"`
+	ApprovedAt string `json:"approved_at,omitempty"`
+	ApprovedBy string `json:"approved_by,omitempty"`
 }
 
-// DeployState 返回部署状态值（state 优先，其次 status）。
-func (s DeployDeliveryStatus) DeployState() string {
-	if s.State != "" {
-		return s.State
+// DeployStepRecord 是执行记录中的一个步骤结果（1.18.0 的 OrchestrationStepRecord）。
+type DeployStepRecord struct {
+	Name       string `json:"name"`
+	OK         bool   `json:"ok"`
+	Detail     string `json:"detail,omitempty"`
+	DetailCode string `json:"detail_code,omitempty"`
+}
+
+// DeployExecutionRecord 是一次计划执行尝试（1.18.0 的 DeployExecutionRecord）。
+type DeployExecutionRecord struct {
+	ID         string             `json:"id"`
+	PlanDigest string             `json:"plan_digest,omitempty"`
+	State      string             `json:"state"` // running | done | failed
+	StartedAt  string             `json:"started_at"`
+	FinishedAt string             `json:"finished_at,omitempty"`
+	Steps      []DeployStepRecord `json:"steps,omitempty"`
+	Notes      []string           `json:"notes,omitempty"`
+}
+
+// DeployDeliveryDetail 是部署侧对一次交付的完整本地视图
+// （GET /api/v1/deploy/deliveries/{id}，1.18.0 的 DeployDeliveryDetail）。
+type DeployDeliveryDetail struct {
+	DeliveryID        string                  `json:"delivery_id"`
+	Seq               int64                   `json:"seq,omitempty"`
+	Environment       string                  `json:"environment,omitempty"`
+	IssuedAt          string                  `json:"issued_at,omitempty"`
+	DiscoveredAt      string                  `json:"discovered_at,omitempty"`
+	State             string                  `json:"state"`
+	PolicyDecision    string                  `json:"policy_decision,omitempty"`
+	MatchedRule       string                  `json:"matched_rule,omitempty"`
+	PendingReason     string                  `json:"pending_reason,omitempty"`
+	PendingReasonCode string                  `json:"pending_reason_code,omitempty"`
+	Services          []string                `json:"services,omitempty"`
+	Plan              *DeployDeliveryPlan     `json:"plan,omitempty"`
+	Approval          *DeployDeliveryApproval `json:"approval,omitempty"`
+	Executions        []DeployExecutionRecord `json:"executions,omitempty"`
+}
+
+// DeployEnvelope 是部署面统一响应外壳（1.18.0 的 ResponseEnvelope + data）。
+type DeployEnvelope struct {
+	Success bool                 `json:"success"`
+	Message string               `json:"message"`
+	Error   string               `json:"error,omitempty"`
+	Data    DeployDeliveryDetail `json:"data"`
+}
+
+// DeployState 返回部署状态值。
+func (s DeployDeliveryDetail) DeployState() string {
+	return s.State
+}
+
+// DeployTerminal 判断部署状态是否为终态（1.18.0 枚举）：
+// applied / failed / rejected 是终态；pending-approval 与 registered 也视为
+// 终态——前者要人批准、后者只登记不应用，轮询推不动，必须报告为待人工动作。
+func DeployTerminal(state string) bool {
+	switch state {
+	case DeployStateApplied, DeployStateFailed, DeployStateRejected,
+		DeployStatePendingApproval, DeployStateRegistered:
+		return true
 	}
-	return s.Status
+	return false
+}
+
+// DeploySucceeded 判断终态是否为成功应用。
+func DeploySucceeded(state string) bool {
+	return state == DeployStateApplied
+}
+
+// DeployNeedsOperator 判断终态是否仍需运维动作（等待批准或仅登记）。
+func DeployNeedsOperator(state string) bool {
+	return state == DeployStatePendingApproval || state == DeployStateRegistered
 }

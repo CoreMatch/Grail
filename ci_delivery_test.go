@@ -164,12 +164,14 @@ func TestMergeConstraintsUnionsAndRequiresApproval(t *testing.T) {
 	}
 }
 
-// deployTransport 按顺序返回若干部署状态响应。
+// deployTransport 按顺序返回若干部署状态响应（契约 1.18.0 的外壳形状）；
+// 响应体里的 ci-abc 占位符会替换成请求路径里的真实交付 ID。
 func deployTransport(t *testing.T, bodies ...string) roundTripFunc {
 	t.Helper()
 	calls := 0
 	return func(req *http.Request) (*http.Response, error) {
-		if !strings.HasPrefix(req.URL.Path, "/api/v1/deploy/deliveries/ci-") {
+		prefix := "/api/v1/deploy/deliveries/"
+		if !strings.HasPrefix(req.URL.Path, prefix) {
 			t.Errorf("unexpected deploy path: %s", req.URL)
 		}
 		if req.Header.Get("X-Deploy-Token") != "deploy-token" {
@@ -183,30 +185,40 @@ func deployTransport(t *testing.T, bodies ...string) roundTripFunc {
 			body = bodies[calls]
 		}
 		calls++
+		body = strings.ReplaceAll(body, "ci-abc", strings.TrimPrefix(req.URL.Path, prefix))
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	}
 }
 
 func TestWaitForDeployPollsUntilTerminal(t *testing.T) {
 	transport := deployTransport(t,
-		`{"delivery_id":"ci-abc","state":"running"}`,
-		`{"delivery_id":"ci-abc","state":"done","effective_versions":[{"service_id":"hrpauth-core","version":"ci-1","digest":"sha256:aa","outcome":"updated"}],"rollback":{"performed":false},"manual_action":""}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applied","policy_decision":"apply","matched_rule":"prod-binary","plan":{"plan_digest":"sha256:ab","baseline":"prev","policy_version":"v1","steps":[{"name":"switch","action":"modify","target":"hrpauth-core","rollbackable":true,"downtime":true}]},"approval":{"required":true,"approved":true,"plan_digest":"sha256:ab"},"executions":[{"id":"exec-1","state":"done","started_at":"2026-12-14T00:00:00Z","steps":[{"name":"switch","ok":true,"detail":"switched"}]}]}}`,
 	)
 	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
-	status, err := waitForDeploy(t.Context(), d, "ci-abc", time.Millisecond, time.Second, nil)
+	detail, err := waitForDeploy(t.Context(), d, "ci-abc", time.Millisecond, time.Second, nil)
 	if err != nil {
 		t.Fatalf("wait: %v", err)
 	}
-	if status.DeployState() != "done" || len(status.EffectiveVersions) != 1 || status.EffectiveVersions[0].Version != "ci-1" {
-		t.Fatalf("unexpected terminal status: %+v", status)
+	if detail.DeployState() != model.DeployStateApplied {
+		t.Fatalf("unexpected terminal detail: %+v", detail)
 	}
-	if !deploySucceeded(status.DeployState()) || !deployTerminal(status.DeployState()) {
-		t.Fatal("done must be a successful terminal state")
+	if detail.Plan == nil || len(detail.Plan.Steps) != 1 || !detail.Plan.Steps[0].Downtime {
+		t.Fatalf("plan steps must survive decoding: %+v", detail.Plan)
+	}
+	if detail.Approval == nil || !detail.Approval.Approved {
+		t.Fatalf("approval must survive decoding: %+v", detail.Approval)
+	}
+	if len(detail.Executions) != 1 || len(detail.Executions[0].Steps) != 1 || !detail.Executions[0].Steps[0].OK {
+		t.Fatalf("execution records must survive decoding: %+v", detail.Executions)
+	}
+	if !model.DeploySucceeded(detail.DeployState()) || !model.DeployTerminal(detail.DeployState()) {
+		t.Fatal("applied must be a successful terminal state")
 	}
 }
 
 func TestWaitForDeployTimesOutWithDeliveryID(t *testing.T) {
-	transport := deployTransport(t, `{"delivery_id":"ci-abc","state":"running"}`)
+	transport := deployTransport(t, `{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applying"}}`)
 	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
 	_, err := waitForDeploy(t.Context(), d, "ci-abc", time.Millisecond, 5*time.Millisecond, nil)
 	if err == nil || !strings.Contains(err.Error(), "ci-abc") {
@@ -215,27 +227,43 @@ func TestWaitForDeployTimesOutWithDeliveryID(t *testing.T) {
 }
 
 func TestDeployStatusRequiresState(t *testing.T) {
-	transport := deployTransport(t, `{"delivery_id":"ci-abc"}`)
+	transport := deployTransport(t, `{"success":true,"message":"ok","data":{"delivery_id":"ci-abc"}}`)
 	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
 	if _, err := d.status(t.Context(), "ci-abc"); err == nil || !strings.Contains(err.Error(), "carries no state") {
 		t.Fatalf("a status without state must fail, got %v", err)
 	}
 }
 
+func TestDeployStatusRejectsMismatchedDelivery(t *testing.T) {
+	transport := deployTransport(t, `{"success":true,"message":"ok","data":{"delivery_id":"ci-other","state":"applied"}}`)
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	if _, err := d.status(t.Context(), "ci-abc"); err == nil || !strings.Contains(err.Error(), "ci-other") {
+		t.Fatalf("a status for another delivery must fail, got %v", err)
+	}
+}
+
 func TestDeployTerminalStates(t *testing.T) {
-	for _, state := range []string{"running", "pending", "planning", "applying", "verifying", "rolling_back", ""} {
-		if deployTerminal(state) {
+	for _, state := range []string{"", "discovered", "approved", "applying", "done", "running"} {
+		if model.DeployTerminal(state) {
 			t.Fatalf("%q must not be terminal", state)
 		}
 	}
-	for _, state := range []string{"done", "failed", "rolled_back", "rejected", "blocked", "awaiting_approval"} {
-		if !deployTerminal(state) {
+	for _, state := range []string{"applied", "failed", "rejected", "pending-approval", "registered"} {
+		if !model.DeployTerminal(state) {
 			t.Fatalf("%q must be terminal", state)
 		}
 	}
-	for _, state := range []string{"failed", "rolled_back", "awaiting_approval", "blocked"} {
-		if deploySucceeded(state) {
+	for _, state := range []string{"failed", "rejected", "pending-approval", "registered"} {
+		if model.DeploySucceeded(state) {
 			t.Fatalf("%q must not count as applied", state)
 		}
+	}
+	for _, state := range []string{"pending-approval", "registered"} {
+		if !model.DeployNeedsOperator(state) {
+			t.Fatalf("%q must be reported as needing an operator", state)
+		}
+	}
+	if model.DeployNeedsOperator("applied") {
+		t.Fatal("applied must not need an operator")
 	}
 }

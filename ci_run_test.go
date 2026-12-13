@@ -450,14 +450,14 @@ func TestCIRunWaitReportsDeployResult(t *testing.T) {
 	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
 	origin := newFakeOrigin(t)
 	transport := ciTransport{origin: origin, deploy: deployTransport(t,
-		`{"delivery_id":"ci-abc","state":"running"}`,
-		`{"delivery_id":"ci-abc","state":"done","effective_versions":[{"service_id":"hrpauth-core","version":"ci-1","digest":"sha256:aa","outcome":"updated"}],"rollback":{"performed":false},"manual_action":""}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applied","policy_decision":"apply","matched_rule":"prod-binary","services":["hrpauth-core"],"plan":{"plan_digest":"sha256:ab","baseline":"prev","policy_version":"v1","steps":[{"name":"switch","action":"modify","target":"hrpauth-core","detail":"switch to ci-1","rollbackable":true,"downtime":true}]},"approval":{"required":true,"approved":true,"plan_digest":"sha256:ab"},"executions":[{"id":"exec-1","plan_digest":"sha256:ab","state":"done","started_at":"2026-12-14T00:00:00Z","steps":[{"name":"switch","ok":true,"detail":"switched to ci-1"}],"notes":[]}]}}`,
 	)}
 	out, err := runCITuned(t, w, transport, fastPolling, "--project", "hrpauth", "--wait")
 	if err != nil {
 		t.Fatalf("wait: %v\n%s", err, out)
 	}
-	for _, want := range []string{"deploy state: done", "hrpauth-core ci-1", "rollback: not performed", "manual action: none"} {
+	for _, want := range []string{"deploy state: applied", "policy decision: apply", "plan sha256:ab", "step switch modify hrpauth-core", "execution exec-1 state done"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in the deploy report:\n%s", want, out)
 		}
@@ -468,7 +468,7 @@ func TestCIRunWaitFailureNamesTheDelivery(t *testing.T) {
 	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
 	origin := newFakeOrigin(t)
 	transport := ciTransport{origin: origin, deploy: deployTransport(t,
-		`{"delivery_id":"ci-abc","state":"failed","detail":"health probe failed","rollback":{"performed":true,"state":"done","detail":"restored ci-0"},"manual_action":"restart the panel project"}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"failed","pending_reason":"health probe failed","executions":[{"id":"exec-1","plan_digest":"sha256:ab","state":"failed","started_at":"2026-12-14T00:00:00Z","steps":[{"name":"verify","ok":false,"detail":"health probe failed"}],"notes":["rolled back to ci-0"]}]}}`,
 	)}
 	out, err := runCITuned(t, w, transport, fastPolling, "--project", "hrpauth", "--wait")
 	if err == nil || !strings.Contains(err.Error(), "--delivery-id") {
@@ -478,7 +478,7 @@ func TestCIRunWaitFailureNamesTheDelivery(t *testing.T) {
 	if len(submits) != 1 || !strings.Contains(err.Error(), submits[0].DeliveryID) {
 		t.Fatalf("the error must name the submitted delivery, got %v", err)
 	}
-	for _, want := range []string{"deploy state: failed", "rollback: performed", "manual action: restart the panel project"} {
+	for _, want := range []string{"deploy state: failed", "pending reason: health probe failed", "verify ok=false", "note: rolled back to ci-0"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in the deploy report:\n%s", want, out)
 		}
@@ -495,7 +495,7 @@ func TestCIRunQueriesExistingDelivery(t *testing.T) {
 	id := submits[0].DeliveryID
 
 	transport := ciTransport{origin: origin, deploy: deployTransport(t,
-		`{"delivery_id":"ci-abc","state":"applied","effective_versions":[{"service_id":"hrpauth-core","version":"ci-1"}]}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applied","services":["hrpauth-core"]}}`,
 	)}
 	out, err := runCITuned(t, w, transport, fastPolling, "--delivery-id", id, "--wait")
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"Grail/internal/client"
+	"Grail/internal/model"
 )
 
 // grail ci 的三种执行方式：只验证、只构建、发布（默认）。
@@ -498,7 +499,7 @@ func followDeploy(ctx context.Context, opts *ciOptions, env *environmentConfig, 
 			err, opts.Environment, deliveryID)
 	}
 	reportDeployStatus(out, status)
-	if !deploySucceeded(status.DeployState()) {
+	if !model.DeploySucceeded(status.DeployState()) {
 		return fmt.Errorf("delivery %s ended in deploy state %q (resume with grail ci --config <delivery.yaml> --environment %s --delivery-id %s --wait)",
 			deliveryID, status.DeployState(), opts.Environment, deliveryID)
 	}

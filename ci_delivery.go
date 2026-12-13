@@ -228,106 +228,109 @@ func newDeployClient(baseURL, token string, transport http.RoundTripper) *deploy
 	return &deployClient{cl: cl, token: token}
 }
 
-// status 读取一次交付的部署执行记录。
-func (d *deployClient) status(ctx context.Context, deliveryID string) (model.DeployDeliveryStatus, error) {
-	var status model.DeployDeliveryStatus
+// status 读取一次交付的部署本地视图（契约 1.18.0：统一响应外壳包 data）。
+func (d *deployClient) status(ctx context.Context, deliveryID string) (model.DeployDeliveryDetail, error) {
+	var detail model.DeployDeliveryDetail
 	path := "/api/v1/deploy/deliveries/" + url.PathEscape(deliveryID)
 	headers := http.Header{}
-	headers.Set("X-Deploy-Token", d.token)
+	if d.token != "" {
+		headers.Set("X-Deploy-Token", d.token)
+	}
 	resp, err := d.cl.Do(ctx, http.MethodGet, path, nil, nil, headers)
 	if err != nil {
-		return status, fmt.Errorf("query deploy status of %s: %w", deliveryID, err)
+		return detail, fmt.Errorf("query deploy status of %s: %w", deliveryID, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return status, fmt.Errorf("query deploy status of %s -> %d: %s", deliveryID, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return detail, fmt.Errorf("query deploy status of %s -> %d: %s", deliveryID, resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		return status, fmt.Errorf("decode deploy status of %s: %w", deliveryID, err)
+	var envelope model.DeployEnvelope
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return detail, fmt.Errorf("decode deploy status of %s: %w", deliveryID, err)
 	}
-	if status.DeployState() == "" {
-		return status, fmt.Errorf("deploy status of %s carries no state", deliveryID)
+	detail = envelope.Data
+	if detail.DeployState() == "" {
+		return detail, fmt.Errorf("deploy status of %s carries no state", deliveryID)
 	}
-	return status, nil
+	if detail.DeliveryID != "" && detail.DeliveryID != deliveryID {
+		return detail, fmt.Errorf("deploy status answered for delivery %q, expected %q", detail.DeliveryID, deliveryID)
+	}
+	return detail, nil
 }
 
 // waitForDeploy 轮询部署状态直到终态或超时；超时与查询失败都显式报错，
 // 并带上交付 ID 以便用 --delivery-id 接续查询。
-func waitForDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryStatus, error) {
+func waitForDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		status, err := d.status(ctx, deliveryID)
+		detail, err := d.status(ctx, deliveryID)
 		if err != nil {
-			return status, err
+			return detail, err
 		}
-		state := status.DeployState()
+		state := detail.DeployState()
 		progressf(out, "  deploy state: %s\n", state)
-		if deployTerminal(state) {
-			return status, nil
+		if model.DeployTerminal(state) {
+			return detail, nil
 		}
 		if !time.Now().Before(deadline) {
-			return status, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, state)
+			return detail, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, state)
 		}
 		select {
 		case <-ctx.Done():
-			return status, ctx.Err()
+			return detail, ctx.Err()
 		case <-time.After(interval):
 		}
 	}
 }
 
-// deployTerminal 判断部署状态是否为终态：成功、失败、回滚、拒绝、阻断、取消，
-// 以及等待运维批准——批准要靠人，轮询推不动，报告为需要人工动作。
-func deployTerminal(state string) bool {
-	switch state {
-	case "done", "succeeded", "success", "applied", "completed",
-		"failed", "error", "rolled_back", "rejected", "blocked", "cancelled", "canceled",
-		"awaiting_approval", "pending_approval":
-		return true
+// reportDeployStatus 输出部署结果：处置状态、策略决定与待批原因、计划与
+// 批准状态，以及每次执行的结果。
+func reportDeployStatus(out io.Writer, detail model.DeployDeliveryDetail) {
+	progressf(out, "deploy state: %s\n", detail.DeployState())
+	if detail.PolicyDecision != "" {
+		progressf(out, "policy decision: %s (rule %s)\n", detail.PolicyDecision, detail.MatchedRule)
 	}
-	return false
-}
-
-// deploySucceeded 判断终态是否为成功应用。
-func deploySucceeded(state string) bool {
-	switch state {
-	case "done", "succeeded", "success", "applied", "completed":
-		return true
+	if detail.PendingReason != "" {
+		progressf(out, "pending reason: %s\n", detail.PendingReason)
 	}
-	return false
-}
-
-// reportDeployStatus 输出部署结果：最终状态、生效版本、回滚结果与所需人工动作。
-func reportDeployStatus(out io.Writer, status model.DeployDeliveryStatus) {
-	progressf(out, "deploy state: %s\n", status.DeployState())
-	if status.Detail != "" {
-		progressf(out, "deploy detail: %s\n", status.Detail)
-	}
-	if len(status.EffectiveVersions) == 0 {
-		progressf(out, "effective versions: none reported\n")
-	}
-	for _, effective := range status.EffectiveVersions {
-		line := fmt.Sprintf("  %s %s", effective.ServiceID, effective.Version)
-		if effective.Digest != "" {
-			line += " " + effective.Digest
+	if plan := detail.Plan; plan != nil {
+		progressf(out, "plan %s baseline %s policy %s\n", plan.PlanDigest, plan.Baseline, plan.PolicyVersion)
+		for _, step := range plan.Steps {
+			flags := ""
+			if step.Rollbackable {
+				flags += " rollbackable"
+			}
+			if step.Downtime {
+				flags += " downtime"
+			}
+			if step.Data {
+				flags += " data"
+			}
+			if step.ManualRecovery {
+				flags += " manual-recovery"
+			}
+			progressf(out, "  step %s %s %s%s\n", step.Name, step.Action, step.Target, flags)
 		}
-		if effective.Outcome != "" {
-			line += " (" + effective.Outcome + ")"
-		}
-		progressf(out, "%s\n", line)
-	}
-	switch {
-	case status.Rollback == nil:
-		progressf(out, "rollback: none reported\n")
-	case status.Rollback.Performed:
-		progressf(out, "rollback: performed, state %s %s\n", status.Rollback.State, status.Rollback.Detail)
-	default:
-		progressf(out, "rollback: not performed\n")
-	}
-	if status.ManualAction == "" {
-		progressf(out, "manual action: none\n")
 	} else {
-		progressf(out, "manual action: %s\n", status.ManualAction)
+		progressf(out, "plan: none reported\n")
+	}
+	if approval := detail.Approval; approval != nil {
+		progressf(out, "approval: required=%t approved=%t digest=%s\n", approval.Required, approval.Approved, approval.PlanDigest)
+	}
+	if len(detail.Executions) == 0 {
+		progressf(out, "executions: none reported\n")
+	}
+	for _, exec := range detail.Executions {
+		progressf(out, "  execution %s state %s plan %s\n", exec.ID, exec.State, exec.PlanDigest)
+		for _, step := range exec.Steps {
+			progressf(out, "    %s ok=%t %s\n", step.Name, step.OK, step.Detail)
+		}
+		for _, note := range exec.Notes {
+			progressf(out, "    note: %s\n", note)
+		}
+	}
+	if model.DeployNeedsOperator(detail.DeployState()) {
+		progressf(out, "manual action: delivery %s stays in state %q and needs an operator\n", detail.DeliveryID, detail.DeployState())
 	}
 }
