@@ -1,0 +1,572 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// testProject 描述临时工作区里的一个项目。
+type testProject struct {
+	name      string
+	dependsOn []string
+	check     []string // 缺省为 true
+	content   string   // 产物字节，缺省为 "<name>-binary"
+	dirty     bool
+}
+
+type workspace struct {
+	root     string
+	config   string
+	orderLog string
+}
+
+// newWorkspace 在临时目录里建好各项目仓库、环境仓与 delivery.yaml。
+func newWorkspace(t *testing.T, projects []testProject) *workspace {
+	t.Helper()
+	root := t.TempDir()
+	w := &workspace{root: root, config: filepath.Join(root, "delivery.yaml"), orderLog: filepath.Join(root, "order.log")}
+	var body strings.Builder
+	body.WriteString("projects:\n")
+	names := make([]string, 0, len(projects))
+	for i, project := range projects {
+		names = append(names, project.name)
+		initRepoAt(t, filepath.Join(root, "repos", project.name), project.dirty, nil)
+		content := project.content
+		if content == "" {
+			content = project.name + "-binary"
+		}
+		checks := project.check
+		if checks == nil {
+			checks = []string{"true"}
+		}
+		body.WriteString(fmt.Sprintf("  %s:\n", project.name))
+		body.WriteString(fmt.Sprintf("    repo: repos/%s\n", project.name))
+		body.WriteString(fmt.Sprintf("    git_repo: CoreMatch/%s\n", project.name))
+		body.WriteString(fmt.Sprintf("    service_id: %s-core\n", project.name))
+		body.WriteString(fmt.Sprintf("    grail_project: %s\n", project.name))
+		body.WriteString("    channel: release\n")
+		body.WriteString("    build:\n      check:\n")
+		for _, check := range checks {
+			body.WriteString(fmt.Sprintf("        - %q\n", check))
+		}
+		body.WriteString("      build:\n")
+		body.WriteString(fmt.Sprintf("        - %q\n",
+			fmt.Sprintf("echo %s >> %s && mkdir -p dist && printf %%s %s > dist/%s", project.name, w.orderLog, content, project.name)))
+		body.WriteString("      platforms: [linux-amd64]\n      artifacts:\n")
+		body.WriteString(fmt.Sprintf("        - resource: %s\n          path: dist/%s\n          platform: linux-amd64\n", project.name, project.name))
+		body.WriteString(fmt.Sprintf("    depends_on: [%s]\n", strings.Join(project.dependsOn, ", ")))
+		body.WriteString("    desired:\n      manager: aapanel\n")
+		body.WriteString(fmt.Sprintf("      install_root: /www/wwwroot/%s\n", project.name))
+		body.WriteString(fmt.Sprintf("      binary_name: %s\n      panel_name: %s\n", project.name, project.name))
+		body.WriteString(fmt.Sprintf("      ports: [{name: http, port: %d}]\n", 2780+i))
+		body.WriteString("      health: {kind: http, target: /healthz, expect_status: 200}\n")
+		body.WriteString("    constraints:\n      change_scope: [binary]\n      required_capabilities: [read, stop, start]\n      approval_required: false\n")
+	}
+	body.WriteString(fmt.Sprintf("groups:\n  all: [%s]\n", strings.Join(names, ", ")))
+	// 环境清单放在独立的环境仓里。
+	initRepoAt(t, filepath.Join(root, "env"), false, map[string]string{"production.yaml": "services: []\n"})
+	body.WriteString("environments:\n  production:\n")
+	body.WriteString("    grail_base_url: https://origin.test\n")
+	body.WriteString("    cupbearer_base_url: https://deploy.test\n")
+	body.WriteString("    env_manifest: env/production.yaml\n")
+	if err := os.WriteFile(w.config, []byte(body.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// initRepoAt 在指定目录建一个 git 仓库并提交（缺省含 main.go）。
+func initRepoAt(t *testing.T, dir string, dirty bool, files map[string]string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q", "-b", "main", ".")
+	// 构建产物按惯例不进版本库：dist/ 进 .gitignore，否则第二次运行会因
+	// 未跟踪的产物被判为脏工作区。
+	all := map[string]string{"main.go": "package main\n", ".gitignore": "dist/\n"}
+	for name, content := range files {
+		all[name] = content
+	}
+	for name, content := range all {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "-c", "user.email=ci@example.test", "-c", "user.name=ci", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+	if dirty {
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main // uncommitted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// ciTransport 把原站请求交给 fakeOrigin，把部署请求交给 deploy。
+type ciTransport struct {
+	origin *fakeOrigin
+	deploy roundTripFunc
+}
+
+func (tr ciTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasPrefix(req.URL.Path, "/api/v1/deploy/") {
+		if tr.deploy == nil {
+			return nil, fmt.Errorf("unexpected deploy request %s", req.URL)
+		}
+		return tr.deploy(req)
+	}
+	return tr.origin.RoundTrip(req)
+}
+
+func runCITest(t *testing.T, w *workspace, transport http.RoundTripper, args ...string) (string, error) {
+	t.Helper()
+	t.Setenv("GRAIL_PUBLISH_TOKEN", "publish-token")
+	t.Setenv("GRAIL_READ_TOKEN", "read-token")
+	t.Setenv("CUPBEARER_DEPLOY_TOKEN", "deploy-token")
+	var out bytes.Buffer
+	err := runCI(t.Context(), append([]string{"--config", w.config, "--environment", "production"}, args...), transport, &out)
+	return out.String(), err
+}
+
+// runCITuned 与 runCITest 相同，但允许调快 --wait 的轮询节奏。
+func runCITuned(t *testing.T, w *workspace, transport http.RoundTripper, tune func(*ciOptions), args ...string) (string, error) {
+	t.Helper()
+	t.Setenv("GRAIL_PUBLISH_TOKEN", "publish-token")
+	t.Setenv("GRAIL_READ_TOKEN", "read-token")
+	t.Setenv("CUPBEARER_DEPLOY_TOKEN", "deploy-token")
+	opts, err := parseCIOptions(append([]string{"--config", w.config, "--environment", "production"}, args...))
+	if err != nil {
+		return "", err
+	}
+	tune(opts)
+	var out bytes.Buffer
+	err = executeCI(t.Context(), opts, transport, &out)
+	return out.String(), err
+}
+
+func fastPolling(opts *ciOptions) {
+	opts.PollInterval = time.Millisecond
+	opts.WaitTimeout = 2 * time.Second
+}
+
+func TestCIRunPublishesAndSubmitsDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 || len(submits) != 1 {
+		t.Fatalf("expected one upload, publish and delivery, got %d/%d/%d\n%s", len(uploads), len(publishes), len(submits), out)
+	}
+	head, err := gitCommit(t.Context(), filepath.Join(w.root, "repos", "hrpauth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(publishes[0].Version, "ci-"+head[:12]+"-") {
+		t.Fatalf("the version must encode the pinned commit, got %s", publishes[0].Version)
+	}
+	if publishes[0].Provenance.Commit != head || publishes[0].Provenance.Builder != ciBuilder {
+		t.Fatalf("provenance must record the pinned commit, got %+v", publishes[0].Provenance)
+	}
+
+	submit := submits[0]
+	if submit.Environment != "production" || len(submit.Services) != 1 {
+		t.Fatalf("unexpected delivery: %+v", submit)
+	}
+	service := submit.Services[0]
+	if service.ServiceID != "hrpauth-core" || service.GitRepo != "CoreMatch/hrpauth" || service.PanelName != "hrpauth" || service.Commit != head {
+		t.Fatalf("unexpected service: %+v", service)
+	}
+	if service.Artifact.Digest != digestBytes([]byte("hrpauth-binary")) || service.Artifact.Size != int64(len("hrpauth-binary")) {
+		t.Fatalf("the delivery must reference the real artifact, got %+v", service.Artifact)
+	}
+	if service.Artifact.Project != "hrpauth" || service.Artifact.Channel != "release" ||
+		service.Artifact.Resource != "hrpauth" || service.Artifact.Platform != "linux-amd64" ||
+		service.Artifact.Version != publishes[0].Version {
+		t.Fatalf("unexpected artifact coordinates: %+v", service.Artifact)
+	}
+	if service.Desired.Manager != "aapanel" || service.Desired.InstallRoot != "/www/wwwroot/hrpauth" ||
+		service.Desired.BinaryName != "hrpauth" || len(service.Desired.Ports) != 1 || service.Desired.Health.ExpectStatus != 200 {
+		t.Fatalf("unexpected desired state: %+v", service.Desired)
+	}
+	envHead, err := gitCommit(t.Context(), filepath.Join(w.root, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if submit.EnvManifest.Path != "env/production.yaml" || submit.EnvManifest.Revision != envHead ||
+		submit.EnvManifest.Digest != digestBytes([]byte("services: []\n")) {
+		t.Fatalf("unexpected env manifest reference: %+v", submit.EnvManifest)
+	}
+	if !strings.Contains(out, "published") || !strings.Contains(out, submit.DeliveryID) {
+		t.Fatalf("the summary must show the status and the delivery id:\n%s", out)
+	}
+}
+
+func TestCIRunSkipsPublishedIdentityButStillDelivers(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	if out, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err != nil {
+		t.Fatalf("second run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 {
+		t.Fatalf("an identical build identity must not be rebuilt or re-uploaded: %d/%d\n%s", len(uploads), len(publishes), out)
+	}
+	if len(submits) != 2 {
+		t.Fatalf("a delivery must still be submitted, got %d", len(submits))
+	}
+	if !strings.Contains(out, "skipped") || !strings.Contains(out, publishes[0].Version) ||
+		!strings.Contains(out, digestBytes([]byte("hrpauth-binary"))) {
+		t.Fatalf("a skip must reference the published version and digest:\n%s", out)
+	}
+	if submits[1].Services[0].Artifact.Version != publishes[0].Version {
+		t.Fatalf("the delivery must reuse the signed artifact: %+v", submits[1].Services[0].Artifact)
+	}
+}
+
+func TestCIRunTopologyChangeReusesSignedArtifacts(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	if out, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	body, err := os.ReadFile(w.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(body), "install_root: /www/wwwroot/hrpauth", "install_root: /www/wwwroot/armorial/hrpauth", 1)
+	if changed == string(body) {
+		t.Fatal("the fixture must contain the install_root to change")
+	}
+	if err := os.WriteFile(w.config, []byte(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err != nil {
+		t.Fatalf("topology-only run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 {
+		t.Fatalf("a topology-only change must not rebuild: %d/%d\n%s", len(uploads), len(publishes), out)
+	}
+	if len(submits) != 2 {
+		t.Fatalf("a topology-only change must produce a new delivery, got %d", len(submits))
+	}
+	if submits[1].Services[0].Desired.InstallRoot != "/www/wwwroot/armorial/hrpauth" {
+		t.Fatalf("the new delivery must carry the new topology: %+v", submits[1].Services[0].Desired)
+	}
+}
+
+func TestCIRunCheckFailureBlocksDependentDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{
+		{name: "hrpauth", check: []string{"printf 'vet failed' >&2; exit 3"}},
+		{name: "haygg", dependsOn: []string{"hrpauth"}},
+	})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--group", "all")
+	if err == nil || !strings.Contains(err.Error(), "delivery not submitted") {
+		t.Fatalf("a failed check must block the delivery, got %v\n%s", err, out)
+	}
+	if !strings.Contains(err.Error(), "hrpauth") || !strings.Contains(err.Error(), "blocked dependents: haygg") {
+		t.Fatalf("the error must name the missing artifact and the blocked dependent, got %v", err)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(submits) != 0 {
+		t.Fatalf("no delivery may be submitted, got %d", len(submits))
+	}
+	if len(uploads) != 1 || len(publishes) != 1 {
+		t.Fatalf("the independent project must still publish: %d/%d\n%s", len(uploads), len(publishes), out)
+	}
+	if !strings.HasPrefix(publishes[0].Version, "ci-") || strings.Contains(publishes[0].Version, "-dirty") {
+		t.Fatalf("the published version must be a clean identity version: %s", publishes[0].Version)
+	}
+	if !strings.Contains(out, "check-failed") || !strings.Contains(out, "published") {
+		t.Fatalf("the summary must show both states:\n%s", out)
+	}
+	if _, statErr := os.Stat(filepath.Join(w.root, "repos", "hrpauth", "dist", "hrpauth")); statErr == nil {
+		t.Fatal("a failed check must not build")
+	}
+}
+
+func TestCIRunDirtyWorktreeBlocksPublish(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth", dirty: true}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "dirty worktree") {
+		t.Fatalf("a dirty worktree must block publishing, got %v\n%s", err, out)
+	}
+	if calls, _, _, _ := origin.snapshot(); len(calls) != 0 {
+		t.Fatalf("a dirty worktree must be caught before any remote call, got %v", calls)
+	}
+
+	out, err = runCITest(t, w, origin, "--project", "hrpauth", "--force")
+	if err != nil {
+		t.Fatalf("--force must publish a dirty worktree: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 || len(submits) != 1 {
+		t.Fatalf("--force must publish: %d/%d/%d\n%s", len(uploads), len(publishes), len(submits), out)
+	}
+	if !strings.Contains(publishes[0].Version, "-dirty") || !strings.Contains(out, "force: dirty worktree") {
+		t.Fatalf("a forced dirty build must be marked and reported: %s\n%s", publishes[0].Version, out)
+	}
+}
+
+func TestCIRunForceRepublishesUnderNewVersion(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	if out, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	out, err := runCITest(t, w, origin, "--project", "hrpauth", "--force")
+	if err != nil {
+		t.Fatalf("forced run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 2 || len(publishes) != 2 || len(submits) != 2 {
+		t.Fatalf("--force must rebuild and republish: %d/%d/%d\n%s", len(uploads), len(publishes), len(submits), out)
+	}
+	if !strings.HasPrefix(publishes[1].Version, publishes[0].Version+"-f") {
+		t.Fatalf("a forced republish needs a new version name: %s vs %s", publishes[1].Version, publishes[0].Version)
+	}
+	if !strings.Contains(out, "force: identity version "+publishes[0].Version+" already exists") {
+		t.Fatalf("--force must report the concrete action:\n%s", out)
+	}
+}
+
+func TestCIRunNoSubmitDeliveryPublishesOnly(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "hrpauth", "--no-submit-delivery")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	_, uploads, publishes, submits := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 {
+		t.Fatalf("publish-only must still publish: %d/%d\n%s", len(uploads), len(publishes), out)
+	}
+	if len(submits) != 0 {
+		t.Fatalf("publish-only must not submit a delivery, got %d", len(submits))
+	}
+}
+
+func TestCIRunValidateOnlyTouchesNothing(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "hrpauth", "--validate-only")
+	if err != nil {
+		t.Fatalf("validate-only: %v\n%s", err, out)
+	}
+	if calls, _, _, _ := origin.snapshot(); len(calls) != 0 {
+		t.Fatalf("validate-only must not call the origin, got %v", calls)
+	}
+	if _, statErr := os.Stat(w.orderLog); statErr == nil {
+		t.Fatal("validate-only must not build")
+	}
+	if !strings.Contains(out, "validated") || !strings.Contains(out, "version ci-") {
+		t.Fatalf("validate-only must report the pinned inputs:\n%s", out)
+	}
+}
+
+func TestCIRunBuildOnlyKeepsLocalArtifacts(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	out, err := runCITest(t, w, origin, "--project", "hrpauth", "--build-only")
+	if err != nil {
+		t.Fatalf("build-only: %v\n%s", err, out)
+	}
+	if calls, _, _, _ := origin.snapshot(); len(calls) != 0 {
+		t.Fatalf("build-only must not call the origin, got %v", calls)
+	}
+	artifact := filepath.Join(w.root, "repos", "hrpauth", "dist", "hrpauth")
+	body, err := os.ReadFile(artifact)
+	if err != nil || string(body) != "hrpauth-binary" {
+		t.Fatalf("build-only must keep the local artifact: %q %v", body, err)
+	}
+	if !strings.Contains(out, "built") {
+		t.Fatalf("build-only must report built projects:\n%s", out)
+	}
+}
+
+func TestCIRunBuildsInDependencyOrder(t *testing.T) {
+	w := newWorkspace(t, []testProject{
+		{name: "core"},
+		{name: "api", dependsOn: []string{"core"}},
+		{name: "web", dependsOn: []string{"api", "core"}},
+	})
+	origin := newFakeOrigin(t)
+	if out, err := runCITest(t, w, origin, "--group", "all"); err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	order, err := os.ReadFile(w.orderLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(order) != "core\napi\nweb\n" {
+		t.Fatalf("unexpected build order: %q", order)
+	}
+	_, _, _, submits := origin.snapshot()
+	if len(submits) != 1 || len(submits[0].Services) != 3 {
+		t.Fatalf("the delivery must carry every service: %+v", submits)
+	}
+	if submits[0].Services[2].Desired.DependsOn[0] != "api-core" || submits[0].Services[2].Desired.DependsOn[1] != "core-core" {
+		t.Fatalf("service dependencies must be service ids: %+v", submits[0].Services[2].Desired.DependsOn)
+	}
+}
+
+func TestCIRunIdentityQueryFailureIsExplicit(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	origin.resolveStatus = 503
+	out, err := runCITest(t, w, origin, "--project", "hrpauth")
+	if err == nil || !strings.Contains(err.Error(), "query published build identity") {
+		t.Fatalf("a remote failure must be explicit, got %v\n%s", err, out)
+	}
+	if !strings.Contains(err.Error(), "delivery not submitted") {
+		t.Fatalf("a failed identity query must block the delivery, got %v", err)
+	}
+	if _, uploads, publishes, submits := origin.snapshot(); len(uploads) != 0 || len(publishes) != 0 || len(submits) != 0 {
+		t.Fatalf("nothing may be published or delivered: %d/%d/%d\n%s", len(uploads), len(publishes), len(submits), out)
+	}
+}
+
+func TestCIRunWaitReportsDeployResult(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	transport := ciTransport{origin: origin, deploy: deployTransport(t,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applied","policy_decision":"apply","matched_rule":"prod-binary","services":["hrpauth-core"],"plan":{"plan_digest":"sha256:ab","baseline":"prev","policy_version":"v1","steps":[{"name":"switch","action":"modify","target":"hrpauth-core","detail":"switch to ci-1","rollbackable":true,"downtime":true}]},"approval":{"required":true,"approved":true,"plan_digest":"sha256:ab"},"executions":[{"id":"exec-1","plan_digest":"sha256:ab","state":"done","started_at":"2026-12-14T00:00:00Z","steps":[{"name":"switch","ok":true,"detail":"switched to ci-1"}],"notes":[]}]}}`,
+	)}
+	out, err := runCITuned(t, w, transport, fastPolling, "--project", "hrpauth", "--wait")
+	if err != nil {
+		t.Fatalf("wait: %v\n%s", err, out)
+	}
+	for _, want := range []string{"deploy state: applied", "policy decision: apply", "plan sha256:ab", "step switch modify hrpauth-core", "execution exec-1 state done"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in the deploy report:\n%s", want, out)
+		}
+	}
+}
+
+func TestCIRunWaitFailureNamesTheDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	transport := ciTransport{origin: origin, deploy: deployTransport(t,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"failed","pending_reason":"health probe failed","executions":[{"id":"exec-1","plan_digest":"sha256:ab","state":"failed","started_at":"2026-12-14T00:00:00Z","steps":[{"name":"verify","ok":false,"detail":"health probe failed"}],"notes":["rolled back to ci-0"]}]}}`,
+	)}
+	out, err := runCITuned(t, w, transport, fastPolling, "--project", "hrpauth", "--wait")
+	if err == nil || !strings.Contains(err.Error(), "--delivery-id") {
+		t.Fatalf("a failed deploy must be resumable by delivery id, got %v\n%s", err, out)
+	}
+	_, _, _, submits := origin.snapshot()
+	if len(submits) != 1 || !strings.Contains(err.Error(), submits[0].DeliveryID) {
+		t.Fatalf("the error must name the submitted delivery, got %v", err)
+	}
+	for _, want := range []string{"deploy state: failed", "pending reason: health probe failed", "verify ok=false", "note: rolled back to ci-0"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in the deploy report:\n%s", want, out)
+		}
+	}
+}
+
+func TestCIRunQueriesExistingDelivery(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	if out, err := runCITest(t, w, origin, "--project", "hrpauth"); err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	_, _, _, submits := origin.snapshot()
+	id := submits[0].DeliveryID
+
+	transport := ciTransport{origin: origin, deploy: deployTransport(t,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-abc","state":"applied","services":["hrpauth-core"]}}`,
+	)}
+	out, err := runCITuned(t, w, transport, fastPolling, "--delivery-id", id, "--wait")
+	if err != nil {
+		t.Fatalf("query: %v\n%s", err, out)
+	}
+	for _, want := range []string{"delivery " + id, "hrpauth-core", "CoreMatch/hrpauth", "deploy state: applied"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in the query report:\n%s", want, out)
+		}
+	}
+	calls, uploads, publishes, _ := origin.snapshot()
+	if len(uploads) != 1 || len(publishes) != 1 {
+		t.Fatalf("a query must not build or publish: %d/%d", len(uploads), len(publishes))
+	}
+	if !strings.Contains(strings.Join(calls, "|"), "GET /v1/deliveries/"+id) {
+		t.Fatalf("the query must read the delivery envelope: %v", calls)
+	}
+
+	if _, err := runCITest(t, w, origin, "--delivery-id", "not a valid id"); err == nil {
+		t.Fatal("an invalid delivery id must fail")
+	}
+}
+
+func TestCIRunRejectsIncompatibleFlags(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	origin := newFakeOrigin(t)
+	cases := map[string][]string{
+		"two modes":            {"--project", "hrpauth", "--validate-only", "--build-only"},
+		"mode with publish":    {"--project", "hrpauth", "--validate-only", "--publish"},
+		"project and group":    {"--project", "hrpauth", "--group", "all"},
+		"no selection":         {},
+		"wait without submit":  {"--project", "hrpauth", "--no-submit-delivery", "--wait"},
+		"force in build mode":  {"--project", "hrpauth", "--build-only", "--force"},
+		"query with project":   {"--project", "hrpauth", "--delivery-id", "ci-1"},
+		"query with validate":  {"--validate-only", "--delivery-id", "ci-1"},
+		"unknown project":      {"--project", "ghost"},
+		"unknown group":        {"--group", "ghost"},
+		"unknown environment":  {"--project", "hrpauth", "--environment", "staging"},
+		"positional arguments": {"--project", "hrpauth", "extra"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			if out, err := runCITest(t, w, origin, args...); err == nil {
+				t.Fatalf("expected an explicit error, got output:\n%s", out)
+			}
+			if calls, _, _, _ := origin.snapshot(); len(calls) != 0 {
+				t.Fatalf("invalid arguments must not reach the origin: %v", calls)
+			}
+		})
+	}
+}
+
+func TestCIRunRequiresPublishToken(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	t.Setenv("GRAIL_PUBLISH_TOKEN", "")
+	t.Setenv("GRAIL_READ_TOKEN", "")
+	var out bytes.Buffer
+	err := runCI(t.Context(), []string{"--config", w.config, "--environment", "production", "--project", "hrpauth"}, newFakeOrigin(t), &out)
+	if err == nil || !strings.Contains(err.Error(), "GRAIL_PUBLISH_TOKEN") {
+		t.Fatalf("publishing without a token must fail, got %v", err)
+	}
+}
+
+func TestCIRunRequiresConfigAndEnvironment(t *testing.T) {
+	if _, err := parseCIOptions([]string{"--environment", "production"}); err == nil {
+		t.Fatal("--config is required")
+	}
+	if _, err := parseCIOptions([]string{"--config", "delivery.yaml"}); err == nil {
+		t.Fatal("--environment is required")
+	}
+	if opts, err := parseCIOptions([]string{"--help"}); err != nil || opts != nil {
+		t.Fatalf("--help must exit cleanly: %+v %v", opts, err)
+	}
+}

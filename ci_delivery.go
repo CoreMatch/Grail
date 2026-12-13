@@ -1,0 +1,336 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"Grail/internal/client"
+	"Grail/internal/model"
+)
+
+// deliveryIDPattern 是交付标识的线上约束：[A-Za-z0-9._-]{1,128}。
+var deliveryIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// deliveryInput 是组装交付清单所需的全部固定输入。
+type deliveryInput struct {
+	Environment string
+	EnvManifest envManifestPin
+	Names       []string // 拓扑序的项目名
+	Projects    map[string]*projectConfig
+	Pins        map[string]repoPin
+	Artifacts   map[string]artifactRef
+	Now         time.Time
+}
+
+// assembleDelivery 组装交付清单：服务按依赖顺序排列，产物取已签发的真实摘要，
+// 环境清单、迁移与约束来自配置；交付 ID 由内容推导，同一请求重试即幂等。
+func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
+	manifest := model.DeliveryManifest{
+		IssuedAt:    in.Now.UTC().Format(time.RFC3339),
+		Environment: in.Environment,
+		EnvManifest: model.EnvManifestRef{
+			Path: in.EnvManifest.Path, Revision: in.EnvManifest.Revision, Digest: in.EnvManifest.Digest,
+		},
+		Services:   []model.DeliveryService{},
+		Migrations: []model.DeliveryMigration{},
+	}
+	for _, name := range in.Names {
+		project, ok := in.Projects[name]
+		if !ok {
+			return manifest, fmt.Errorf("unknown project %q", name)
+		}
+		pin, ok := in.Pins[name]
+		if !ok {
+			return manifest, fmt.Errorf("project %q has no pinned repository", name)
+		}
+		artifact, ok := in.Artifacts[name]
+		if !ok {
+			return manifest, fmt.Errorf("project %q has no published artifact", name)
+		}
+		desired := project.Desired
+		if desired == nil {
+			return manifest, fmt.Errorf("project %q declares no desired state", name)
+		}
+		service := model.DeliveryService{
+			ServiceID: *project.ServiceID,
+			GitRepo:   pin.GitRepo,
+			PanelName: *desired.PanelName,
+			Commit:    pin.Commit,
+			Artifact: model.DeliveryArtifact{
+				Project: artifact.Project, Channel: artifact.Channel, Version: artifact.Version,
+				Platform: artifact.Platform, Resource: artifact.Resource, Digest: artifact.Digest, Size: artifact.Size,
+			},
+			Desired: model.DesiredState{
+				Manager: *desired.Manager, InstallRoot: *desired.InstallRoot, WorkDir: desired.WorkDir,
+				BinaryName: *desired.BinaryName,
+				Ports:      []model.DeliveryPort{},
+				Domains:    append([]string{}, desired.Domains...),
+				DependsOn:  []string{},
+				Health: model.HealthCheck{
+					Kind: *desired.Health.Kind, Target: *desired.Health.Target, ExpectStatus: *desired.Health.ExpectStatus,
+				},
+				ConfigRefs: append([]string{}, desired.ConfigRefs...),
+			},
+		}
+		for _, port := range desired.Ports {
+			service.Desired.Ports = append(service.Desired.Ports, model.DeliveryPort{Name: *port.Name, Port: *port.Port})
+		}
+		for _, dep := range project.DependsOn {
+			dependency, ok := in.Projects[dep]
+			if !ok || dependency.ServiceID == nil {
+				return manifest, fmt.Errorf("project %q depends on %q which is not part of this delivery", name, dep)
+			}
+			service.Desired.DependsOn = append(service.Desired.DependsOn, *dependency.ServiceID)
+		}
+		manifest.Services = append(manifest.Services, service)
+
+		for _, migration := range project.Migrations {
+			manifest.Migrations = append(manifest.Migrations, model.DeliveryMigration{
+				Kind:          *migration.Kind,
+				From:          append([]string{}, *migration.From...),
+				To:            append([]string{}, *migration.To...),
+				Preconditions: append([]string{}, migration.Preconditions...),
+				Cutover:       append([]string{}, migration.Cutover...),
+				RetireWhen:    migration.RetireWhen,
+				DataHandling:  migration.DataHandling,
+				Recovery:      migration.Recovery,
+			})
+		}
+	}
+	constraints, err := mergeConstraints(in.Names, in.Projects)
+	if err != nil {
+		return manifest, err
+	}
+	manifest.Constraints = constraints
+	manifest.DeliveryID = newDeliveryID(submitRequest(manifest))
+	return manifest, nil
+}
+
+// mergeConstraints 合并参与交付的各项目约束：列表按依赖顺序去重合并，
+// approval_required 任一为真即为真；基线必须唯一，冲突显式报错。
+func mergeConstraints(names []string, projects map[string]*projectConfig) (model.DeliveryConstraints, error) {
+	merged := model.DeliveryConstraints{
+		ChangeScope:          []string{},
+		RequiredCapabilities: []string{},
+		Verification:         []string{},
+	}
+	baselines := map[string]bool{}
+	for _, name := range names {
+		constraints := projects[name].Constraints
+		if constraints == nil {
+			return merged, fmt.Errorf("project %q declares no constraints", name)
+		}
+		if constraints.Baseline != "" {
+			baselines[constraints.Baseline] = true
+		}
+		merged.ChangeScope = appendUnique(merged.ChangeScope, constraints.ChangeScope...)
+		merged.RequiredCapabilities = appendUnique(merged.RequiredCapabilities, constraints.RequiredCapabilities...)
+		merged.Verification = appendUnique(merged.Verification, constraints.Verification...)
+		if *constraints.ApprovalRequired {
+			merged.ApprovalRequired = true
+		}
+	}
+	switch len(baselines) {
+	case 0:
+	case 1:
+		for baseline := range baselines {
+			merged.Baseline = baseline
+		}
+	default:
+		return merged, fmt.Errorf("projects declare conflicting constraint baselines: %s", strings.Join(sortedKeys(baselines), ", "))
+	}
+	return merged, nil
+}
+
+func appendUnique(values []string, extra ...string) []string {
+	seen := map[string]bool{}
+	for _, value := range values {
+		seen[value] = true
+	}
+	for _, value := range extra {
+		if !seen[value] {
+			seen[value] = true
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+// submitRequest 把交付清单转成提交请求体：去掉服务端分配的 seq 与 issuer。
+func submitRequest(manifest model.DeliveryManifest) model.SubmitDeliveryRequest {
+	return model.SubmitDeliveryRequest{
+		DeliveryID:  manifest.DeliveryID,
+		IssuedAt:    manifest.IssuedAt,
+		Environment: manifest.Environment,
+		EnvManifest: manifest.EnvManifest,
+		Services:    manifest.Services,
+		Migrations:  manifest.Migrations,
+		Constraints: manifest.Constraints,
+	}
+}
+
+// newDeliveryID 由提交内容推导交付 ID：同一内容重试得到同一 ID（原站按幂等
+// 重试处理），内容不同则 ID 不同，不会误撞 409。
+func newDeliveryID(req model.SubmitDeliveryRequest) string {
+	req.DeliveryID = ""
+	raw, err := json.Marshal(req)
+	if err != nil {
+		// 请求体只含可序列化的基本类型，序列化不会失败。
+		panic(fmt.Sprintf("marshal delivery request: %v", err))
+	}
+	sum := sha256.Sum256(raw)
+	return "ci-" + hex.EncodeToString(sum[:])[:40]
+}
+
+// submitDelivery 提交交付清单，返回状态码（201 新建 / 200 幂等重试）与回执。
+func submitDelivery(ctx context.Context, cl *client.Client, manifest model.DeliveryManifest) (int, model.DeliverySummary, error) {
+	status, summary, err := cl.SubmitDelivery(ctx, submitRequest(manifest))
+	if err != nil {
+		return status, summary, fmt.Errorf("submit delivery %s: %w", manifest.DeliveryID, err)
+	}
+	return status, summary, nil
+}
+
+// describeDelivery 读取已提交交付版本的签名信封并解析负载。
+func describeDelivery(ctx context.Context, cl *client.Client, deliveryID string) (model.DeliveryManifest, error) {
+	var manifest model.DeliveryManifest
+	envelope, err := cl.GetDelivery(ctx, deliveryID)
+	if err != nil {
+		return manifest, fmt.Errorf("query delivery %s: %w", deliveryID, err)
+	}
+	if err := json.Unmarshal(envelope.Payload, &manifest); err != nil {
+		return manifest, fmt.Errorf("decode delivery %s payload: %w", deliveryID, err)
+	}
+	if manifest.DeliveryID != deliveryID {
+		return manifest, fmt.Errorf("origin returned delivery %q, expected %q", manifest.DeliveryID, deliveryID)
+	}
+	return manifest, nil
+}
+
+// deployClient 面向 Cupbearer 部署 API（凭据走 X-Deploy-Token）。
+type deployClient struct {
+	cl    *client.Client
+	token string
+}
+
+func newDeployClient(baseURL, token string, transport http.RoundTripper) *deployClient {
+	cl := client.New(baseURL)
+	cl.HTTP.Transport = transport
+	return &deployClient{cl: cl, token: token}
+}
+
+// status 读取一次交付的部署本地视图（契约 1.18.0：统一响应外壳包 data）。
+func (d *deployClient) status(ctx context.Context, deliveryID string) (model.DeployDeliveryDetail, error) {
+	var detail model.DeployDeliveryDetail
+	path := "/api/v1/deploy/deliveries/" + url.PathEscape(deliveryID)
+	headers := http.Header{}
+	if d.token != "" {
+		headers.Set("X-Deploy-Token", d.token)
+	}
+	resp, err := d.cl.Do(ctx, http.MethodGet, path, nil, nil, headers)
+	if err != nil {
+		return detail, fmt.Errorf("query deploy status of %s: %w", deliveryID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return detail, fmt.Errorf("query deploy status of %s -> %d: %s", deliveryID, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	var envelope model.DeployEnvelope
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return detail, fmt.Errorf("decode deploy status of %s: %w", deliveryID, err)
+	}
+	detail = envelope.Data
+	if detail.DeployState() == "" {
+		return detail, fmt.Errorf("deploy status of %s carries no state", deliveryID)
+	}
+	if detail.DeliveryID != "" && detail.DeliveryID != deliveryID {
+		return detail, fmt.Errorf("deploy status answered for delivery %q, expected %q", detail.DeliveryID, deliveryID)
+	}
+	return detail, nil
+}
+
+// waitForDeploy 轮询部署状态直到终态或超时；超时与查询失败都显式报错，
+// 并带上交付 ID 以便用 --delivery-id 接续查询。
+func waitForDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		detail, err := d.status(ctx, deliveryID)
+		if err != nil {
+			return detail, err
+		}
+		state := detail.DeployState()
+		progressf(out, "  deploy state: %s\n", state)
+		if model.DeployTerminal(state) {
+			return detail, nil
+		}
+		if !time.Now().Before(deadline) {
+			return detail, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, state)
+		}
+		select {
+		case <-ctx.Done():
+			return detail, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// reportDeployStatus 输出部署结果：处置状态、策略决定与待批原因、计划与
+// 批准状态，以及每次执行的结果。
+func reportDeployStatus(out io.Writer, detail model.DeployDeliveryDetail) {
+	progressf(out, "deploy state: %s\n", detail.DeployState())
+	if detail.PolicyDecision != "" {
+		progressf(out, "policy decision: %s (rule %s)\n", detail.PolicyDecision, detail.MatchedRule)
+	}
+	if detail.PendingReason != "" {
+		progressf(out, "pending reason: %s\n", detail.PendingReason)
+	}
+	if plan := detail.Plan; plan != nil {
+		progressf(out, "plan %s baseline %s policy %s\n", plan.PlanDigest, plan.Baseline, plan.PolicyVersion)
+		for _, step := range plan.Steps {
+			flags := ""
+			if step.Rollbackable {
+				flags += " rollbackable"
+			}
+			if step.Downtime {
+				flags += " downtime"
+			}
+			if step.Data {
+				flags += " data"
+			}
+			if step.ManualRecovery {
+				flags += " manual-recovery"
+			}
+			progressf(out, "  step %s %s %s%s\n", step.Name, step.Action, step.Target, flags)
+		}
+	} else {
+		progressf(out, "plan: none reported\n")
+	}
+	if approval := detail.Approval; approval != nil {
+		progressf(out, "approval: required=%t approved=%t digest=%s\n", approval.Required, approval.Approved, approval.PlanDigest)
+	}
+	if len(detail.Executions) == 0 {
+		progressf(out, "executions: none reported\n")
+	}
+	for _, exec := range detail.Executions {
+		progressf(out, "  execution %s state %s plan %s\n", exec.ID, exec.State, exec.PlanDigest)
+		for _, step := range exec.Steps {
+			progressf(out, "    %s ok=%t %s\n", step.Name, step.OK, step.Detail)
+		}
+		for _, note := range exec.Notes {
+			progressf(out, "    note: %s\n", note)
+		}
+	}
+	if model.DeployNeedsOperator(detail.DeployState()) {
+		progressf(out, "manual action: delivery %s stays in state %q and needs an operator\n", detail.DeliveryID, detail.DeployState())
+	}
+}

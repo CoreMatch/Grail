@@ -174,6 +174,30 @@ func (c *Client) ResolveVersion(ctx context.Context, project, channel, version s
 	return &out, nil
 }
 
+// LookupVersion 解析指定版本；版本不存在（404）时返回 nil, nil，
+// 其余非 2xx 返回错误——远端故障必须显式失败，不得当作"无变更"。
+func (c *Client) LookupVersion(ctx context.Context, project, channel, version string) (*model.ResolveResponse, error) {
+	path := fmt.Sprintf("/v1/projects/%s/channels/%s/resolve", url.PathEscape(project), url.PathEscape(channel))
+	q := url.Values{}
+	q.Set("version", version)
+	resp, err := c.Do(ctx, http.MethodGet, path, q, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errorFromResponse(resp)
+	}
+	var out model.ResolveResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SyncChanges 拉取同步增量（节点身份）。
 func (c *Client) SyncChanges(ctx context.Context, since string) (*model.SyncChanges, error) {
 	q := url.Values{}

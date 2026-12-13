@@ -25,6 +25,11 @@ func (r *resourceFlags) Set(value string) error {
 }
 
 func run(ctx context.Context, args []string, transport http.RoundTripper) error {
+	// grail ci 子命令：交付配置驱动的检查、构建、发布与交付版本提交。
+	// 其余参数仍是原有的标志位发布方式，行为不变。
+	if len(args) > 0 && args[0] == "ci" {
+		return runCI(ctx, args[1:], transport, os.Stdout)
+	}
 	flags := flag.NewFlagSet("grail", flag.ContinueOnError)
 	base := flags.String("base-url", "", "Cupbearer distribution origin")
 	project := flags.String("project", "", "project name")
@@ -159,24 +164,34 @@ func publishWith(ctx context.Context, input publishInput, token, readToken strin
 		}
 		req.Resources = append(req.Resources, item)
 	}
-	path := fmt.Sprintf("/v1/projects/%s/channels/%s/versions", url.PathEscape(input.Project), url.PathEscape(input.Channel))
+	if progress != nil {
+		progress(fmt.Sprintf("请求签发 %s/%s/%s", input.Project, input.Channel, input.Version))
+	}
+	version, err := publishVersion(ctx, cl, input.Project, input.Channel, req)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Published %s/%s/%s", input.Project, input.Channel, version), nil
+}
+
+// publishVersion 请求原站签发版本，并确认返回的是带签名的目标版本。
+// 标志位发布与 grail ci 共用这条路径。
+func publishVersion(ctx context.Context, cl *client.Client, project, channel string, req model.PublishRequest) (string, error) {
+	path := fmt.Sprintf("/v1/projects/%s/channels/%s/versions", url.PathEscape(project), url.PathEscape(channel))
 	var published struct {
 		Project   string          `json:"project"`
 		Channel   string          `json:"channel"`
 		Version   string          `json:"version"`
 		Signature model.Signature `json:"signature"`
 	}
-	if progress != nil {
-		progress(fmt.Sprintf("请求签发 %s/%s/%s", input.Project, input.Channel, input.Version))
-	}
 	if err := cl.PostJSON(ctx, path, req, &published); err != nil {
 		return "", fmt.Errorf("publish version: %w", err)
 	}
-	if published.Project != input.Project || published.Channel != input.Channel || published.Version != input.Version ||
+	if published.Project != project || published.Channel != channel || published.Version != req.Version ||
 		published.Signature.Alg != "ed25519" || published.Signature.KeyID == "" || published.Signature.Value == "" {
 		return "", fmt.Errorf("Cupbearer did not confirm the signed release")
 	}
-	return fmt.Sprintf("Published %s/%s/%s", input.Project, input.Channel, published.Version), nil
+	return published.Version, nil
 }
 
 func upload(ctx context.Context, cl *client.Client, name, platform, path string) (model.PublishResource, error) {
