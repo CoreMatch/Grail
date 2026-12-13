@@ -38,7 +38,7 @@ grail ci --config delivery.yaml --environment production --delivery-id ci-… --
 | `--config` | 交付配置文件，必填 |
 | `--environment` | 目标环境名，必填，取自配置 |
 | `--project` / `--group` | 单个项目或项目组，只能给一个；选中项连同其传递依赖一起交付 |
-| `--validate-only` | 只解析并校验配置与 Git 输入，不构建、不上传 |
+| `--validate-only` | 只解析并校验配置与 Git 输入，不构建、不上传、不发起任何网络请求 |
 | `--build-only` | 只运行检查与构建，保留本地产物，不访问远端 |
 | `--publish` | 默认行为：检查、构建、上传、发布并提交交付版本 |
 | `--no-submit-delivery` | 只发布、不提交交付（库、资产等没有部署目标的项目） |
@@ -53,6 +53,7 @@ grail ci --config delivery.yaml --environment production --delivery-id ci-… --
 | `GRAIL_PUBLISH_TOKEN` | 上传产物、请求签发版本、提交交付版本 |
 | `GRAIL_READ_TOKEN` | 查询已发布构建身份、回读签名清单、查询交付版本（缺省回退到发布令牌） |
 | `CUPBEARER_DEPLOY_TOKEN` | `--wait` 轮询部署状态（`X-Deploy-Token`） |
+| `GRAIL_ROOT_PUBLIC_KEY` | 钉住的原站根公钥（base64 的 ed25519），交付信封用它验签；优先于配置里的 `environments.<env>.root_public_key` |
 
 ### 执行流程
 
@@ -68,12 +69,30 @@ grail ci --config delivery.yaml --environment production --delivery-id ci-… --
    环境为进程环境叠加配置声明值（声明值覆盖同名进程变量）。检查失败记为 `check-failed` 且不构建；
    构建失败或声明的产物未生成都显式报错。检查失败同时阻止该产物的发布，以及任何依赖它的交付。
 4. **发布**：上传 blob、请求签发版本（来源记录 `builder=grail-ci`、提交、构建时间），随后回读签名清单，
-   取真实摘要与大小。交付清单引用的每个产物都必须确认已发布，缺一个就报出缺哪个并**不提交**。
-5. **提交交付版本**：组装并 `POST /v1/deliveries`；`--wait` 时轮询部署 API 到终态。失败时错误信息带交付 ID，
-   可用 `--delivery-id` 接续查询。
+   取原站真正签发的摘要与大小，并与本地构建产物逐项比对（缺资源、摘要或大小不符都报错）。
+   交付清单引用的每个产物都必须确认已签发，缺一个就报出缺哪个并**不提交**。
+5. **提交交付版本**：组装并 `POST /v1/deliveries`，用钉住的原站根公钥验签返回的信封（见「信任边界」），
+   只采用验签通过的负载；`--wait` 时轮询部署 API 到终态。失败时错误信息带交付 ID，
+   可用 `--delivery-id` 接续查询（查询结果同样验签）。
 
 输出是逐项目汇总表（`skipped` / `check-failed` / `build-failed` / `built` / `published` / `validated` / `error`）、
 交付 ID 与部署状态（最终状态、生效版本、回滚结果、所需人工动作）。任何失败都以非零退出码结束。
+
+### 信任边界（交付信封验签）
+
+Grail CI 不轻信原站的回复。`POST /v1/deliveries` 与 `GET /v1/deliveries/{delivery_id}` 返回的是
+**签名信封** `{payload, signature{key_id, alg, value}}`，Grail 用本地钉住的原站根公钥按 ed25519 验签，
+只有验签通过的负载才被当作交付记录使用：
+
+- 锚点来源：环境变量 `GRAIL_ROOT_PUBLIC_KEY` 优先，其次 `environments.<env>.root_public_key`；
+  两者都是公开的签名密钥（base64 的 32 字节 ed25519 公钥），不是秘密，但由运行者掌控而不是由配置文件说了算。
+- 缺锚点、信封未签名或只回裸清单、签名不匹配钉住的根、负载里的 `delivery_id` 与请求不一致——
+  一律显式报错并以非零退出码结束，绝不退化为「按字段名解析摘要」。
+- 打印出的 `seq`、`issuer` 以及 `--wait` 跟随的交付 ID 都取自验签后的负载。
+- 只有会消费交付信封的路径需要锚点：提交交付与 `--delivery-id` 查询；`--validate-only`、`--build-only`、
+  `--no-submit-delivery` 不要求锚点。
+- 验签之外不做「负载与本地提交内容逐字段相等」的强校验：原站会丢弃它尚不支持的字段（如 `artifacts[]`），
+  逐字段比对只会制造假失败。内容一致性由内容推导的交付 ID 与原站的 409 摘要语义保证。
 
 ### delivery.yaml
 
@@ -92,6 +111,7 @@ projects:
       platforms: [linux-amd64]
       artifacts:
         - {resource: hrpauth, path: dist/hrpauth, platform: linux-amd64}
+        # 同一平台可继续声明附属产物（如前端归档），交付清单按声明顺序引用该平台的全部产物
     depends_on: []
     desired:
       manager: aapanel
@@ -118,6 +138,7 @@ environments:
     cupbearer_base_url: https://deploy.example.com   # 不部署时可留空或省略
     env_manifest: deploy/production.yaml             # 环境清单文件，须位于某个 git 检出内
     platform: linux-amd64                            # 可省略：项目声明多个产物时必填
+    root_public_key: <base64 ed25519>                # 可省略：钉住的原站根公钥，交付信封用它验签
 ```
 
 校验是严格的，不会静默补默认值：
@@ -130,11 +151,16 @@ environments:
   `--no-submit-delivery` 与 `--delivery-id` 模式不要求这些拓扑字段。
 - `depends_on` 只能引用已声明的项目，不得自引用、不得重复、不得成环；`groups` 的成员必须存在。
 - `environments.*.grail_base_url`（以及非空的 `cupbearer_base_url`）必须是 HTTP(S) origin。
+- `environments.*.root_public_key` 可省略；给出时必须能解码成 ed25519 根公钥，否则报「不是钉住的原站根公钥」。
 
 交付清单相关约定：
 
 - 选中项 = `--project`/`--group` 指定的项目及其全部传递依赖；依赖方的产物必须同批可用，所以依赖也进交付。
-- 每个服务只引用一个产物：环境声明 `platform` 时取该平台的产物，未声明时要求项目只声明一个产物。
+- 一个服务交付所选平台上声明的**全部**产物：环境 `platform` 命中该平台的所有产物声明，按声明顺序写进
+  `services[].artifacts[]`，首个同时写入旧字段 `services[].artifact`（部署方要执行的那个产物）。
+  未声明 `platform` 时要求项目只声明一个产物；声明多个产物就必须显式给出平台——「随便挑一个」不是交付语义。
+- 只有一个产物时不写 `artifacts` 键：单产物服务的清单字节与交付 ID 逐字节不变，老部署方读 `artifact` 即可。
+- `publish` 上传的是 `build.artifacts` 声明的全部产物（含其他平台的），交付只引用本平台的那批。
 - `desired.depends_on` 写依赖项目的 `service_id`；`desired.panel_name` 写进清单的服务 `panel_name`。
 - 迁移按依赖顺序拼接；约束按依赖顺序去重合并，`approval_required` 任一为真即为真，`baseline` 必须唯一（冲突报错）。
 - 交付 ID 由提交内容（含 `issued_at`）推导：同一请求重试是幂等的（原站返回 200），内容不同则 ID 不同。
@@ -147,6 +173,7 @@ environments:
 POST /v1/deliveries                      Authorization: Bearer <发布令牌>，仅原站
   body = DeliveryManifest 去掉服务端分配的 seq 与 issuer
   201 新建 | 200 同一 delivery_id 的相同内容重试 | 409 同一 delivery_id 不同内容
+  响应 = 签名信封（与 GET 同形状），必须用钉住的根公钥验签后才采用
 GET  /v1/deliveries?since=<cursor>&limit=<n>
   -> {"deliveries":[{delivery_id,seq,issuer,issued_at,environment,service_count,env_revision}],"cursor":"…"}
 GET  /v1/deliveries/{delivery_id}
@@ -162,6 +189,7 @@ GET  /v1/deliveries/{delivery_id}
     "service_id": "hrpauth-core", "git_repo": "CoreMatch/Armorial-Core", "panel_name": "hrpauth", "commit": "<git sha>",
     "artifact": {"project": "hrpauth", "channel": "release", "version": "ci-…", "platform": "linux-amd64",
                  "resource": "hrpauth", "digest": "sha256:<64hex>", "size": 1024},
+    "artifacts": ["同 artifact 形状，按声明顺序，首个等于 artifact；只有一个产物时省略这个键"],
     "desired": {"manager": "aapanel", "install_root": "/www/wwwroot/armorial/hrpauth", "work_dir": "",
                 "binary_name": "hrpauth", "ports": [{"name": "http", "port": 2778}], "domains": ["auth.example"],
                 "depends_on": [], "health": {"kind": "http", "target": "/healthz", "expect_status": 200},
@@ -173,6 +201,12 @@ GET  /v1/deliveries/{delivery_id}
                   "verification": [], "approval_required": false}
 }
 ```
+
+`services[].artifacts[]` 是契约 1.19.0 的数组化多产物字段（`baremetal.artifacts[]`）：一个服务可以交付
+二进制加前端归档等多个产物，单数 `artifact` 保留兼容并始终等于数组首个元素。原站与部署面都会忽略它们
+还不支持的字段，所以 Grail 先于 Cupbearer 发出 `artifacts[]` 是安全的；但部署面真正消费附属产物
+仍要等 Cupbearer 实现 `baremetal.artifacts[]`。MC-Contract 的 `grail.yaml` 目前仍是 openapi 0.3.0、
+DeliveryService 只有单数 `artifact`，需要契约 owner 同步。
 
 产物上传与发布沿用既有接口：`POST /v1/blobs`（`X-Grail-Digest`）、`POST /v1/projects/{project}/channels/{channel}/versions`，
 读取用 `GET …/resolve?version=<版本号>`。契约的权威来源是 MC-Contract 的 `docs/api/openapi/grail.yaml`。
