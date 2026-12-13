@@ -178,11 +178,16 @@ GET  /v1/deliveries/{delivery_id}
 读取用 `GET …/resolve?version=<版本号>`。契约的权威来源是 MC-Contract 的 `docs/api/openapi/grail.yaml`。
 
 部署状态（`--wait`）：`GET <cupbearer_base_url>/api/v1/deploy/deliveries/{id}`，带 `X-Deploy-Token`。
-客户端读取 `state`（或 `status`）、`effective_versions[{service_id,version,digest,outcome}]`、
-`rollback{performed,state,detail}`、`manual_action`、`detail`；缺 `state` 视为契约不符并报错。
-终态：`done|succeeded|success|applied|completed`、`failed|error`、`rolled_back`、`rejected|blocked`、
-`cancelled|canceled`、`awaiting_approval|pending_approval`（等待批准只能靠人，报告为所需人工动作）；
-其余状态继续轮询，超时报错并给出交付 ID。只有成功应用才以零退出码结束。
+响应是统一外壳 `{success, message, data}`，`data` 即契约 1.18.0 的 `DeployDeliveryDetail`：
+`state`、`policy_decision`、`matched_rule`、`pending_reason`、`services`、
+`plan{plan_digest, baseline, policy_version, steps[{name, action, target, detail, rollbackable, downtime, data, manual_recovery}]}`、
+`approval{required, approved, plan_digest, approved_at, approved_by}`、
+`executions[{id, plan_digest, state, started_at, finished_at, steps[{name, ok, detail}], notes}]`。
+缺 `state` 视为契约不符并报错；响应里的 `delivery_id` 与请求不一致也报错。
+状态枚举：`discovered | registered | pending-approval | approved | applying | applied | failed | rejected`。
+终态：`applied`、`failed`、`rejected`，以及 `pending-approval` 与 `registered`——后两者轮询推不动，
+报告为需要运维动作（批准或人工应用）；其余状态继续轮询，超时报错并给出交付 ID。
+只有 `applied` 才以零退出码结束。
 
 ## Desktop app
 
