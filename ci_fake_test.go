@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -114,12 +115,22 @@ func (f *fakeOrigin) RoundTrip(req *http.Request) (*http.Response, error) {
 		f.submits = append(f.submits, body)
 		status := f.submitStatus
 		if status == 0 {
-			status = http.StatusCreated
+			// 与线上契约一致：同一 ID 的相同内容是幂等重试（200），
+			// 同一 ID 的不同内容是冲突（409），否则新建（201）。
+			previous, seen := f.deliveries[body.DeliveryID]
+			switch {
+			case seen && reflect.DeepEqual(previous, body):
+				status = http.StatusOK
+			case seen:
+				status = http.StatusConflict
+			default:
+				status = http.StatusCreated
+			}
 		}
 		if status == http.StatusConflict {
 			return respond(req, status, `{"error":"delivery_id already used with different content"}`), nil
 		}
-		if status < 300 {
+		if _, seen := f.deliveries[body.DeliveryID]; !seen {
 			f.deliveries[body.DeliveryID] = body
 		}
 		payload := fmt.Sprintf(`{"delivery_id":%q,"seq":%d,"issuer":"origin","issued_at":%q,"environment":%q,"service_count":%d,"env_revision":%q}`,

@@ -169,7 +169,7 @@ func deployTransport(t *testing.T, bodies ...string) roundTripFunc {
 	t.Helper()
 	calls := 0
 	return func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != "/api/v1/deploy/deliveries/ci-abc" {
+		if !strings.HasPrefix(req.URL.Path, "/api/v1/deploy/deliveries/ci-") {
 			t.Errorf("unexpected deploy path: %s", req.URL)
 		}
 		if req.Header.Get("X-Deploy-Token") != "deploy-token" {

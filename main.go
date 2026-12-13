@@ -25,6 +25,11 @@ func (r *resourceFlags) Set(value string) error {
 }
 
 func run(ctx context.Context, args []string, transport http.RoundTripper) error {
+	// grail ci 子命令：交付配置驱动的检查、构建、发布与交付版本提交。
+	// 其余参数仍是原有的标志位发布方式，行为不变。
+	if len(args) > 0 && args[0] == "ci" {
+		return runCI(ctx, args[1:], transport, os.Stdout)
+	}
 	flags := flag.NewFlagSet("grail", flag.ContinueOnError)
 	base := flags.String("base-url", "", "Cupbearer distribution origin")
 	project := flags.String("project", "", "project name")
