@@ -63,6 +63,16 @@ func discoverDeliveryConfigs(root string, maxDepth int) ([]string, error) {
 	return found, nil
 }
 
+// hasDesired 判断选中项目里是否有任何一个声明了期望状态（可作为交付服务）。
+func hasDesired(cfg *deliveryConfig, names []string) bool {
+	for _, name := range names {
+		if p := cfg.Projects[name]; p != nil && p.Desired != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // runCIAll 实现 `grail ci all`：从当前目录发现全部交付清单，逐仓执行完整协议
 // （差异检查 → 构建发布 → 提交交付 → 自动批准/应用 → 等终态），单仓失败不阻断
 // 其余仓库，最后输出汇总并以非零码收尾。

@@ -183,6 +183,14 @@ func executeCI(ctx context.Context, opts *ciOptions, transport http.RoundTripper
 		return err
 	}
 	deliver := opts.Mode == modePublish && !opts.NoSubmit && opts.DeliveryID == ""
+	// `grail ci all`：没有任何项目声明 desired 的仓库（纯插件/纯库）自动降级为
+	// 只发布产物、不提交交付——与其文档口径一致，全量流程因此可以闭眼跑通。
+	if deliver && opts.All {
+		if probe, perr := cfg.resolveSelection("", ""); perr == nil && !hasDesired(cfg, probe) {
+			opts.NoSubmit, opts.Wait, opts.Approve, deliver = true, false, false, false
+			progressf(out, "artifacts-only repo (no desired declared): publish without a delivery\n")
+		}
+	}
 	if err := cfg.validate(deliver); err != nil {
 		return err
 	}

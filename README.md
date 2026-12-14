@@ -48,7 +48,7 @@ grail login                       # 一次性录入并持久化凭据（本地�
 | `--delivery-id` | 不构建不提交，按 ID 查询或接续等待已有交付 |
 | `--wait` | 提交后轮询部署状态直到终态，报告结果与所需人工动作 |
 | `--approve` | 配合 `--wait`：遇到 `pending-approval` 自动取当前 plan_digest 批准并 apply，继续轮询到真终态 |
-| `all`（位置参数，须在最前） | 从当前目录向下最多 3 级发现全部 `delivery.yaml`，逐仓执行完整协议；环境缺省 `production`，发布模式自动 `--wait --approve`；单仓失败不阻断其余仓库，末尾汇总 |
+| `all`（位置参数，须在最前） | 从当前目录向下最多 3 级发现全部 `delivery.yaml`，逐仓执行完整协议；环境缺省 `production`，发布模式自动 `--wait --approve`；没有任何项目声明 `desired` 的纯产物仓自动降级为只发布不提交交付；单仓失败不阻断其余仓库，末尾汇总 |
 
 ### 凭据：一次录入，自动持久化
 

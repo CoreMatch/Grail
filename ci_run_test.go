@@ -58,6 +58,7 @@ func (w *workspace) setEnvPlatform(t *testing.T, platform string) {
 // newWorkspace 在临时目录里建好各项目仓库、环境仓与 delivery.yaml。
 func newWorkspace(t *testing.T, projects []testProject) *workspace {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // 隔离本机真实凭据库，保持测试 hermetic
 	root := t.TempDir()
 	w := &workspace{root: root, config: filepath.Join(root, "delivery.yaml"), orderLog: filepath.Join(root, "order.log")}
 	var body strings.Builder

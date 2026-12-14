@@ -126,6 +126,20 @@ func TestDiscoverDeliveryConfigs(t *testing.T) {
 	}
 }
 
+func TestHasDesired(t *testing.T) {
+	cfg := &deliveryConfig{Projects: map[string]*projectConfig{
+		"pure":  {},
+		"svc":   {Desired: &desiredConfig{}},
+		"other": {},
+	}}
+	if hasDesired(cfg, []string{"pure", "other"}) {
+		t.Fatal("artifact-only selection must not count as deliverable")
+	}
+	if !hasDesired(cfg, []string{"pure", "svc"}) {
+		t.Fatal("one desired project makes the selection deliverable")
+	}
+}
+
 func TestAuthRejectedClassification(t *testing.T) {
 	rejected := &client.HTTPError{Method: http.MethodGet, Path: "/v1/x", Status: http.StatusForbidden, Credential: credRead}
 	if kind, ok := client.AuthRejected(fmt.Errorf("submit failed: %w", rejected)); !ok || kind != credRead {
