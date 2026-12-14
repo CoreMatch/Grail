@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -47,6 +46,8 @@ type ciOptions struct {
 	Group        string
 	Mode         string
 	Wait         bool
+	Approve      bool
+	All          bool
 	DeliveryID   string
 	Force        bool
 	NoSubmit     bool
@@ -62,6 +63,12 @@ type projectStatus struct {
 
 // parseCIOptions 解析 grail ci 的参数；--help 返回 nil, nil。
 func parseCIOptions(args []string) (*ciOptions, error) {
+	// `grail ci all`：全量模式，自动发现各级子目录的 delivery.yaml（该位置参数须在最前）。
+	all := false
+	if len(args) > 0 && args[0] == "all" {
+		all = true
+		args = args[1:]
+	}
 	flags := flag.NewFlagSet("grail ci", flag.ContinueOnError)
 	config := flags.String("config", "", "path to delivery.yaml")
 	environment := flags.String("environment", "", "target environment declared in the config")
@@ -71,6 +78,7 @@ func parseCIOptions(args []string) (*ciOptions, error) {
 	buildOnly := flags.Bool("build-only", false, "run checks and build, keep local artifacts, no upload")
 	publish := flags.Bool("publish", false, "checks, build, publish and submit a delivery (default)")
 	wait := flags.Bool("wait", false, "poll the deploy status after submitting")
+	approve := flags.Bool("approve", false, "auto approve/apply pending deliveries while waiting (implies --wait)")
 	deliveryID := flags.String("delivery-id", "", "resume or query an existing delivery instead of submitting")
 	force := flags.Bool("force", false, "re-run even if the build identity is already published; publish from a dirty worktree")
 	noSubmit := flags.Bool("no-submit-delivery", false, "publish only, without submitting a delivery")
@@ -94,7 +102,8 @@ func parseCIOptions(args []string) (*ciOptions, error) {
 	}
 	opts := &ciOptions{
 		Config: *config, Environment: *environment, Project: *project, Group: *group,
-		Mode: modePublish, Wait: *wait, DeliveryID: *deliveryID, Force: *force, NoSubmit: *noSubmit,
+		Mode: modePublish, Wait: *wait, Approve: *approve, All: all,
+		DeliveryID: *deliveryID, Force: *force, NoSubmit: *noSubmit,
 		PollInterval: ciPollInterval, WaitTimeout: ciWaitTimeout,
 	}
 	switch {
@@ -103,7 +112,23 @@ func parseCIOptions(args []string) (*ciOptions, error) {
 	case *buildOnly:
 		opts.Mode = modeBuild
 	}
-	if opts.Config == "" {
+	if opts.All {
+		if opts.Config != "" || opts.Project != "" || opts.Group != "" || opts.DeliveryID != "" {
+			return nil, fmt.Errorf("grail ci all discovers delivery.yaml files itself; drop --config/--project/--group/--delivery-id")
+		}
+		if opts.Environment == "" {
+			opts.Environment = "production"
+		}
+		if opts.Mode == modePublish {
+			// 全量模式就是「一条命令把新版本推到生产」：提交后自动跟进并批准应用。
+			opts.Wait = true
+			opts.Approve = true
+		}
+	}
+	if opts.Approve {
+		opts.Wait = true
+	}
+	if opts.Config == "" && !opts.All {
 		return nil, fmt.Errorf("--config is required")
 	}
 	if opts.Environment == "" {
@@ -127,6 +152,28 @@ func runCI(ctx context.Context, args []string, transport http.RoundTripper, out 
 	if err != nil || opts == nil {
 		return err
 	}
+	if opts.All {
+		return runCIAll(ctx, opts, transport, out)
+	}
+	return runCIWithAuthRetry(ctx, opts, transport, out)
+}
+
+// runCIWithAuthRetry 执行一轮 CI；若凭据被原站拒绝（401/403），交互式重新索取该
+// 类别凭据并落盘，然后整轮重试一次。ci 是幂等的（同 commit → skipped；交付 ID 由
+// 内容推导 → 原站按重试接受），整轮重跑安全。非交互时把原错误与 login 指引抛出。
+func runCIWithAuthRetry(ctx context.Context, opts *ciOptions, transport http.RoundTripper, out io.Writer) error {
+	err := executeCI(ctx, opts, transport, out)
+	kind, rejected := client.AuthRejected(err)
+	if !rejected {
+		return err
+	}
+	if !inputInteractive() {
+		return fmt.Errorf("%w\ncredential %q was rejected and no terminal is available: run `grail login` to re-enter it", err, kind)
+	}
+	if _, rerr := refreshCredential(kind, "原站拒绝了已保存的凭据，请重新输入"); rerr != nil {
+		return rerr
+	}
+	progressf(out, "credential refreshed, rerunning\n")
 	return executeCI(ctx, opts, transport, out)
 }
 
@@ -156,20 +203,21 @@ func executeCI(ctx context.Context, opts *ciOptions, transport http.RoundTripper
 		return err
 	}
 
-	publishToken := os.Getenv("GRAIL_PUBLISH_TOKEN")
-	readToken := os.Getenv("GRAIL_READ_TOKEN")
-	if readToken == "" {
-		readToken = publishToken
-	}
-	if opts.Mode == modePublish && publishToken == "" {
-		return fmt.Errorf("set GRAIL_PUBLISH_TOKEN to publish")
-	}
-	if opts.Wait {
-		if env.CupbearerBaseURL == "" {
-			return fmt.Errorf("environments.%s.cupbearer_base_url is required for --wait", opts.Environment)
+	// 凭据取用顺序：显式 env > 本地凭据库（grail login）> 交互输入并持久化。
+	// 只有 publish 模式才需要 grail 令牌；validate/build 干跑不必索取。
+	var publishToken, readToken string
+	if opts.Mode == modePublish {
+		var terr error
+		if publishToken, readToken, terr = grailTokens(true); terr != nil {
+			return terr
 		}
-		if os.Getenv("CUPBEARER_DEPLOY_TOKEN") == "" {
-			return fmt.Errorf("set CUPBEARER_DEPLOY_TOKEN for --wait")
+	}
+	if opts.Wait || opts.Approve {
+		if env.CupbearerBaseURL == "" {
+			return fmt.Errorf("environments.%s.cupbearer_base_url is required for --wait/--approve", opts.Environment)
+		}
+		if _, err := resolveCredential(credDeploy, ""); err != nil {
+			return err
 		}
 	}
 
@@ -294,8 +342,10 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 	publishToken, readToken string, transport http.RoundTripper, out io.Writer) error {
 	publishCl := client.New(*env.GrailBaseURL).WithBearer(publishToken)
 	publishCl.HTTP.Transport = transport
+	publishCl.Credential = credPublish
 	readCl := client.New(*env.GrailBaseURL).WithBearer(readToken)
 	readCl.HTTP.Transport = transport
+	readCl.Credential = credRead
 
 	rows := make([]projectStatus, 0, len(names))
 	published := map[string][]artifactRef{}
@@ -484,23 +534,21 @@ func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig,
 	if !deliveryIDPattern.MatchString(opts.DeliveryID) {
 		return fmt.Errorf("invalid --delivery-id %q, expected [A-Za-z0-9._-]{1,128}", opts.DeliveryID)
 	}
-	readToken := os.Getenv("GRAIL_READ_TOKEN")
-	if readToken == "" {
-		readToken = os.Getenv("GRAIL_PUBLISH_TOKEN")
+	_, readToken, err := grailTokens(false)
+	if err != nil {
+		return err
 	}
-	if readToken == "" {
-		return fmt.Errorf("set GRAIL_READ_TOKEN to query a delivery")
-	}
-	if opts.Wait {
+	if opts.Wait || opts.Approve {
 		if env.CupbearerBaseURL == "" {
-			return fmt.Errorf("environments.%s.cupbearer_base_url is required for --wait", opts.Environment)
+			return fmt.Errorf("environments.%s.cupbearer_base_url is required for --wait/--approve", opts.Environment)
 		}
-		if os.Getenv("CUPBEARER_DEPLOY_TOKEN") == "" {
-			return fmt.Errorf("set CUPBEARER_DEPLOY_TOKEN for --wait")
+		if _, err := resolveCredential(credDeploy, ""); err != nil {
+			return err
 		}
 	}
 	cl := client.New(*env.GrailBaseURL).WithBearer(readToken)
 	cl.HTTP.Transport = transport
+	cl.Credential = credRead
 	manifest, err := describeDelivery(ctx, cl, opts.DeliveryID, root)
 	if err != nil {
 		return err
@@ -525,8 +573,17 @@ func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig,
 
 // followDeploy 轮询部署状态并报告结果；失败时带上交付 ID 以便接续查询。
 func followDeploy(ctx context.Context, opts *ciOptions, env *environmentConfig, deliveryID string, transport http.RoundTripper, out io.Writer) error {
-	deploy := newDeployClient(env.CupbearerBaseURL, os.Getenv("CUPBEARER_DEPLOY_TOKEN"), transport)
-	status, err := waitForDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out)
+	token, err := resolveCredential(credDeploy, "")
+	if err != nil {
+		return err
+	}
+	deploy := newDeployClient(env.CupbearerBaseURL, token, transport)
+	var status model.DeployDeliveryDetail
+	if opts.Approve {
+		status, err = driveDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out)
+	} else {
+		status, err = waitForDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out)
+	}
 	if err != nil {
 		return fmt.Errorf("%w (resume with grail ci --config <delivery.yaml> --environment %s --delivery-id %s --wait)",
 			err, opts.Environment, deliveryID)

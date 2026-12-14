@@ -732,7 +732,6 @@ func TestCIRunRejectsIncompatibleFlags(t *testing.T) {
 		"two modes":            {"--project", "hrpauth", "--validate-only", "--build-only"},
 		"mode with publish":    {"--project", "hrpauth", "--validate-only", "--publish"},
 		"project and group":    {"--project", "hrpauth", "--group", "all"},
-		"no selection":         {},
 		"wait without submit":  {"--project", "hrpauth", "--no-submit-delivery", "--wait"},
 		"force in build mode":  {"--project", "hrpauth", "--build-only", "--force"},
 		"query with project":   {"--project", "hrpauth", "--delivery-id", "ci-1"},
@@ -756,6 +755,7 @@ func TestCIRunRejectsIncompatibleFlags(t *testing.T) {
 
 func TestCIRunRequiresPublishToken(t *testing.T) {
 	w := newWorkspace(t, []testProject{{name: "hrpauth"}})
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // 隔离本机真实凭据库
 	t.Setenv("GRAIL_PUBLISH_TOKEN", "")
 	t.Setenv("GRAIL_READ_TOKEN", "")
 	var out bytes.Buffer

@@ -487,23 +487,27 @@ func (c *deliveryConfig) environment(name string) (*environmentConfig, error) {
 
 // resolveSelection 把 --project/--group 解析为本次交付的项目集合：选中项
 // 及其全部传递依赖（依赖方的产物必须同批可用），再按 depends_on 拓扑排序。
-// 同层按项目名字典序，保证顺序确定。
+// 同层按项目名字典序，保证顺序确定。两者都不给即全量交付所有项目
+// （`grail ci all` 的缺省语义）。
 func (c *deliveryConfig) resolveSelection(project, group string) ([]string, error) {
-	if (project == "") == (group == "") {
-		return nil, fmt.Errorf("specify exactly one of --project or --group")
+	if project != "" && group != "" {
+		return nil, fmt.Errorf("--project and --group are mutually exclusive")
 	}
 	var seeds []string
-	if project != "" {
+	switch {
+	case project != "":
 		if c.Projects[project] == nil {
 			return nil, fmt.Errorf("unknown project %q (known: %s)", project, strings.Join(sortedKeys(c.Projects), ", "))
 		}
 		seeds = []string{project}
-	} else {
+	case group != "":
 		members, ok := c.Groups[group]
 		if !ok {
 			return nil, fmt.Errorf("unknown group %q (known: %s)", group, strings.Join(sortedKeys(c.Groups), ", "))
 		}
 		seeds = members
+	default:
+		seeds = sortedKeys(c.Projects)
 	}
 	selected := map[string]bool{}
 	var include func(name string)

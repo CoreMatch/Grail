@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -228,12 +230,30 @@ func rootAnchor(environment string, env *environmentConfig) (ed25519.PublicKey, 
 		}
 		return key, nil
 	}
+	if store, err := loadStoredCredentials(); err == nil && store.RootPublicKey != "" {
+		key, derr := signing.DecodePublicKey(store.RootPublicKey)
+		if derr != nil {
+			return nil, fmt.Errorf("stored %s: %w", rootPublicKeyEnv, derr)
+		}
+		return key, nil
+	}
 	if env != nil && env.RootPublicKey != "" {
 		key, err := signing.DecodePublicKey(env.RootPublicKey)
 		if err != nil {
 			return nil, fmt.Errorf("environments.%s.root_public_key: %w", environment, err)
 		}
 		return key, nil
+	}
+	// 交互式终端：现场索取根公钥（公开值）并持久化到本地凭据库，一次录入后续免问。
+	if inputInteractive() {
+		value, perr := resolveCredential(credRootKey, "交付回执必须用本地钉住的原站根公钥验签")
+		if perr == nil {
+			key, derr := signing.DecodePublicKey(value)
+			if derr != nil {
+				return nil, fmt.Errorf("%s: %w", rootPublicKeyEnv, derr)
+			}
+			return key, nil
+		}
 	}
 	return nil, fmt.Errorf("no pinned Grail root public key: set %s or environments.%s.root_public_key "+
 		"(delivery records are only trusted after their envelope verifies against it)", rootPublicKeyEnv, environment)
@@ -295,6 +315,7 @@ type deployClient struct {
 func newDeployClient(baseURL, token string, transport http.RoundTripper) *deployClient {
 	cl := client.New(baseURL)
 	cl.HTTP.Transport = transport
+	cl.Credential = credDeploy
 	return &deployClient{cl: cl, token: token}
 }
 
@@ -313,7 +334,8 @@ func (d *deployClient) status(ctx context.Context, deliveryID string) (model.Dep
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return detail, fmt.Errorf("query deploy status of %s -> %d: %s", deliveryID, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return detail, &client.HTTPError{Method: http.MethodGet, Path: path, Status: resp.StatusCode,
+			Snippet: strings.TrimSpace(string(snippet)), Credential: credDeploy}
 	}
 	var envelope model.DeployEnvelope
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
@@ -327,6 +349,175 @@ func (d *deployClient) status(ctx context.Context, deliveryID string) (model.Dep
 		return detail, fmt.Errorf("deploy status answered for delivery %q, expected %q", detail.DeliveryID, deliveryID)
 	}
 	return detail, nil
+}
+
+// post 发送一次部署控制面写请求（X-Deploy-Token 鉴权），返回状态码与响应体。
+// 非 2xx 一律给出携带 Credential 的 client.HTTPError，供鉴权失败重索取识别。
+func (d *deployClient) post(ctx context.Context, path string, body any) (int, []byte, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, err
+	}
+	headers := http.Header{}
+	headers.Set("Content-Type", "application/json")
+	if d.token != "" {
+		headers.Set("X-Deploy-Token", d.token)
+	}
+	resp, err := d.cl.Do(ctx, http.MethodPost, path, nil, bytes.NewReader(raw), headers)
+	if err != nil {
+		return 0, nil, fmt.Errorf("post %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, snippet, &client.HTTPError{Method: http.MethodPost, Path: path,
+			Status: resp.StatusCode, Snippet: strings.TrimSpace(string(snippet)), Credential: credDeploy}
+	}
+	return resp.StatusCode, snippet, nil
+}
+
+// ping 用一次最小列表读取探测编排面的可达性与凭据有效性（`grail login` 校验用）。
+func (d *deployClient) ping(ctx context.Context) error {
+	path := "/api/v1/deploy/deliveries"
+	headers := http.Header{}
+	if d.token != "" {
+		headers.Set("X-Deploy-Token", d.token)
+	}
+	resp, err := d.cl.Do(ctx, http.MethodGet, path, nil, nil, headers)
+	if err != nil {
+		return fmt.Errorf("ping cupbearer deploy api: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return &client.HTTPError{Method: http.MethodGet, Path: path, Status: resp.StatusCode,
+			Snippet: strings.TrimSpace(string(snippet)), Credential: credDeploy}
+	}
+	return nil
+}
+
+// approve 批准当前计划（POST .../approve）。409 且响应给出不同的最新 plan_digest
+// 时不报错，而是把新摘要返回给调用方换摘要重试；其余失败照常报错。
+func (d *deployClient) approve(ctx context.Context, deliveryID, planDigest, comment string) (int, string, error) {
+	path := "/api/v1/deploy/deliveries/" + url.PathEscape(deliveryID) + "/approve"
+	code, raw, err := d.post(ctx, path, map[string]string{"plan_digest": planDigest, "comment": comment})
+	if err == nil {
+		return code, "", nil
+	}
+	if code == http.StatusConflict {
+		var envelope struct {
+			Data struct {
+				PlanDigest string `json:"plan_digest"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Data.PlanDigest != "" && envelope.Data.PlanDigest != planDigest {
+			return code, envelope.Data.PlanDigest, nil
+		}
+	}
+	return code, "", err
+}
+
+// apply 触发计划执行（POST .../apply）。409 表示已有单飞执行在途，视为已接受。
+func (d *deployClient) apply(ctx context.Context, deliveryID string) error {
+	path := "/api/v1/deploy/deliveries/" + url.PathEscape(deliveryID) + "/apply"
+	_, _, err := d.post(ctx, path, map[string]any{})
+	if err != nil {
+		var he *client.HTTPError
+		if errors.As(err, &he) && he.Status == http.StatusConflict {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// currentPlanDigest 轮询直到编排面报出当前计划的 plan_digest。
+func (d *deployClient) currentPlanDigest(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time) (string, error) {
+	for {
+		detail, err := d.status(ctx, deliveryID)
+		if err != nil {
+			return "", err
+		}
+		if detail.Plan != nil && detail.Plan.PlanDigest != "" {
+			return detail.Plan.PlanDigest, nil
+		}
+		if !time.Now().Before(deadline) {
+			return "", fmt.Errorf("delivery %s is pending approval but no plan_digest was reported", deliveryID)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// autoApproveAndApply 自动走完 pending-approval 的升级协议：取当前 plan_digest、
+// 批准（409 换新摘要重试一次）、触发 apply，然后交回 driveDeploy 继续轮询。
+func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time, out io.Writer) error {
+	digest, err := d.currentPlanDigest(ctx, deliveryID, interval, deadline)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		code, fresh, aerr := d.approve(ctx, deliveryID, digest, "auto-approved by grail ci")
+		if aerr != nil {
+			return fmt.Errorf("approve delivery %s: %w", deliveryID, aerr)
+		}
+		progressf(out, "  approve http %d (plan %s)\n", code, digest)
+		if fresh == "" {
+			break
+		}
+		digest = fresh
+	}
+	if err := d.apply(ctx, deliveryID); err != nil {
+		return fmt.Errorf("apply delivery %s: %w", deliveryID, err)
+	}
+	progressf(out, "  apply requested\n")
+	return nil
+}
+
+// driveDeploy 在 waitForDeploy 的基础上加入自动批准/应用：pending-approval 时
+// 走 autoApproveAndApply 后继续轮询，直到 applied/failed/rejected 等真终态。
+// deadline 前的 404 视为交付尚未被编排面发现，继续轮询。
+func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
+	deadline := time.Now().Add(timeout)
+	approvalRounds := 0
+	var last model.DeployDeliveryDetail
+	for {
+		detail, err := d.status(ctx, deliveryID)
+		if err != nil {
+			var he *client.HTTPError
+			if !errors.As(err, &he) || he.Status != http.StatusNotFound || !time.Now().Before(deadline) {
+				return last, err
+			}
+		} else {
+			last = detail
+			state := detail.DeployState()
+			progressf(out, "  deploy state: %s\n", state)
+			if state == model.DeployStatePendingApproval {
+				if approvalRounds >= 3 {
+					return detail, fmt.Errorf("delivery %s is still pending approval after %d auto approve/apply rounds", deliveryID, approvalRounds)
+				}
+				approvalRounds++
+				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out); err != nil {
+					return detail, err
+				}
+				continue
+			}
+			if model.DeployTerminal(state) {
+				return detail, nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return last, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, last.DeployState())
+		}
+		select {
+		case <-ctx.Done():
+			return last, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }
 
 // waitForDeploy 轮询部署状态直到终态或超时；超时与查询失败都显式报错，

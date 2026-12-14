@@ -232,8 +232,8 @@ func TestResolveSelectionOrdersDependenciesAndPinsTransitiveRepos(t *testing.T) 
 	if _, err := cfg.resolveSelection("hrpauth", "backend"); err == nil {
 		t.Fatal("--project together with --group must fail")
 	}
-	if _, err := cfg.resolveSelection("", ""); err == nil {
-		t.Fatal("neither --project nor --group must fail")
+	if order, err := cfg.resolveSelection("", ""); err != nil || strings.Join(order, ",") != "hrpauth,haygg" {
+		t.Fatalf("no selection must deliver every project: %v %v", order, err)
 	}
 }
 

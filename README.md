@@ -31,6 +31,8 @@ is a hard error, never a silent skip.
 grail ci --config delivery.yaml --environment production --project hrpauth
 grail ci --config delivery.yaml --environment production --group backend --wait
 grail ci --config delivery.yaml --environment production --delivery-id ci-… --wait
+grail ci all                      # 在工作区根目录：发现各级 delivery.yaml，逐仓发布并自动批准/应用
+grail login                       # 一次性录入并持久化凭据（本地凭据库）
 ```
 
 | 参数 | 作用 |
@@ -45,8 +47,17 @@ grail ci --config delivery.yaml --environment production --delivery-id ci-… --
 | `--force` | 显式重跑：身份已发布也重新构建并发布新版本；允许从脏工作区发布 |
 | `--delivery-id` | 不构建不提交，按 ID 查询或接续等待已有交付 |
 | `--wait` | 提交后轮询部署状态直到终态，报告结果与所需人工动作 |
+| `--approve` | 配合 `--wait`：遇到 `pending-approval` 自动取当前 plan_digest 批准并 apply，继续轮询到真终态 |
+| `all`（位置参数，须在最前） | 从当前目录向下最多 3 级发现全部 `delivery.yaml`，逐仓执行完整协议；环境缺省 `production`，发布模式自动 `--wait --approve`；单仓失败不阻断其余仓库，末尾汇总 |
 
-令牌只从环境变量读取，秘密不进配置文件：
+### 凭据：一次录入，自动持久化
+
+`grail login` 交互式录入四类凭据，写入本地凭据库 `<UserConfigDir>/grail/credentials.json`
+（目录 0700、文件 0600，原子替换）；可选 `--grail-url` / `--cupbearer-url` 在录入时探测令牌有效性。
+运行期取用顺序恒为 **显式环境变量 > 本地凭据库 > 交互输入并自动落盘**；凭据被原站拒绝（401/403）时
+CLI 现场重新索取该凭据、覆盖保存并整轮重试（ci 全链路幂等，重跑安全）。非交互环境下取不到凭据则报错并提示 login。
+
+环境变量仍可显式覆盖（CI 机器等场景），秘密不写进 `delivery.yaml`：
 
 | 环境变量 | 用途 |
 | --- | --- |
@@ -84,8 +95,9 @@ Grail CI 不轻信原站的回复。`POST /v1/deliveries` 与 `GET /v1/deliverie
 **签名信封** `{payload, signature{key_id, alg, value}}`，Grail 用本地钉住的原站根公钥按 ed25519 验签，
 只有验签通过的负载才被当作交付记录使用：
 
-- 锚点来源：环境变量 `GRAIL_ROOT_PUBLIC_KEY` 优先，其次 `environments.<env>.root_public_key`；
-  两者都是公开的签名密钥（base64 的 32 字节 ed25519 公钥），不是秘密，但由运行者掌控而不是由配置文件说了算。
+- 锚点来源：环境变量 `GRAIL_ROOT_PUBLIC_KEY` 优先，其次本地凭据库（`grail login` 录入），再次
+  `environments.<env>.root_public_key`；交互式终端下都没有时现场索取并持久化。
+  这些都是公开的签名密钥（base64 的 32 字节 ed25519 公钥），不是秘密，但由运行者掌控而不是由配置文件说了算。
 - 缺锚点、信封未签名或只回裸清单、签名不匹配钉住的根、负载里的 `delivery_id` 与请求不一致——
   一律显式报错并以非零退出码结束，绝不退化为「按字段名解析摘要」。
 - 打印出的 `seq`、`issuer` 以及 `--wait` 跟随的交付 ID 都取自验签后的负载。

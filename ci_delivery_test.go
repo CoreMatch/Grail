@@ -69,6 +69,7 @@ func TestVerifyDeliveryEnvelope(t *testing.T) {
 
 func TestRootAnchorPrefersEnvironmentVariable(t *testing.T) {
 	env := &environmentConfig{EnvManifest: strPtr("env.yaml")}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // 隔离本机真实凭据库
 	// 没有锚点：显式报错，指出两个来源。
 	t.Setenv(rootPublicKeyEnv, "")
 	if _, err := rootAnchor("production", env); err == nil ||
