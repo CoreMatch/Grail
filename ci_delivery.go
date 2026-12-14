@@ -25,6 +25,10 @@ import (
 // deliveryIDPattern 是交付标识的线上约束：[A-Za-z0-9._-]{1,128}。
 var deliveryIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
+// errApplyBusy 表示编排面的单飞执行槽被别的交付占着（apply 返回 409）：
+// 这不是失败，只是「还没轮到我们」，调用方据此排队重试。
+var errApplyBusy = errors.New("another deploy apply is already in flight")
+
 // rootPublicKeyEnv 是本地钉住的原站根公钥（base64 ed25519）；CI 侧优先用它，
 // 这样同一份 delivery.yaml 可以指向不同原站而信任锚仍由运行者掌控。
 const rootPublicKeyEnv = "GRAIL_ROOT_PUBLIC_KEY"
@@ -417,14 +421,16 @@ func (d *deployClient) approve(ctx context.Context, deliveryID, planDigest, comm
 	return code, "", err
 }
 
-// apply 触发计划执行（POST .../apply）。409 表示已有单飞执行在途，视为已接受。
+// apply 触发计划执行（POST .../apply）。409 表示编排面的单飞执行槽已被占用，
+// 返回 errApplyBusy 让调用方排队重试——吞掉它会让并行交付以为已经起跑，
+// 实则停在 approved 直到轮询超时。
 func (d *deployClient) apply(ctx context.Context, deliveryID string) error {
 	path := "/api/v1/deploy/deliveries/" + url.PathEscape(deliveryID) + "/apply"
 	_, _, err := d.post(ctx, path, map[string]any{})
 	if err != nil {
 		var he *client.HTTPError
 		if errors.As(err, &he) && he.Status == http.StatusConflict {
-			return nil
+			return fmt.Errorf("%s: %w", path, errApplyBusy)
 		}
 		return err
 	}
@@ -454,6 +460,7 @@ func (d *deployClient) currentPlanDigest(ctx context.Context, deliveryID string,
 
 // autoApproveAndApply 自动走完 pending-approval 的升级协议：取当前 plan_digest、
 // 批准（409 换新摘要重试一次）、触发 apply，然后交回 driveDeploy 继续轮询。
+// apply 撞上单飞 409 不算失败：本仓已批准，等执行槽空出来即可。
 func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time, out io.Writer) error {
 	digest, err := d.currentPlanDigest(ctx, deliveryID, interval, deadline)
 	if err != nil {
@@ -471,6 +478,11 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 		digest = fresh
 	}
 	if err := d.apply(ctx, deliveryID); err != nil {
+		// 排队：执行槽被别人占着，交回 driveDeploy 继续轮询，下一轮 approved 再试。
+		if errors.Is(err, errApplyBusy) {
+			progressf(out, "  apply queued: another apply is in flight\n")
+			return nil
+		}
 		return fmt.Errorf("apply delivery %s: %w", deliveryID, err)
 	}
 	progressf(out, "  apply requested\n")
@@ -478,7 +490,8 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 }
 
 // driveDeploy 在 waitForDeploy 的基础上加入自动批准/应用：pending-approval 时
-// 走 autoApproveAndApply 后继续轮询，直到 applied/failed/rejected 等真终态。
+// 走 autoApproveAndApply，approved 时重试 apply（单飞被占就排队再试），直到
+// applied/failed/rejected 等真终态。
 // deadline 前的 404 视为交付尚未被编排面发现，继续轮询。
 func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
@@ -504,6 +517,14 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 					return detail, err
 				}
 				continue
+			}
+			if state == model.DeployStateApproved {
+				// approved 却不是 applying：要么 apply 从没送达，要么上一笔在途时被
+				// 单飞挡回。重试一次——受理或 409 都继续轮询（排队语义），
+				// 不能让并行交付停在 approved 直到超时。不 continue，照走轮询节流。
+				if err := d.apply(ctx, deliveryID); err != nil && !errors.Is(err, errApplyBusy) {
+					return detail, fmt.Errorf("apply delivery %s: %w", deliveryID, err)
+				}
 			}
 			if model.DeployTerminal(state) {
 				return detail, nil

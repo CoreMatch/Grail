@@ -416,3 +416,79 @@ func TestDeployTerminalStates(t *testing.T) {
 		t.Fatal("applied must not need an operator")
 	}
 }
+
+// busyDeployBody 是 approved 状态的部署详情（带当前计划摘要）。
+const busyDeployBody = `{"success":true,"message":"ok","data":{"delivery_id":"ci-busy",` +
+	`"state":"approved","plan":{"plan_digest":"sha256:ab","steps":[{"name":"switch","action":"modify"}]}}}`
+
+// TestDriveDeployQueuesBehindBusyApply 并行交付会撞编排面的单飞执行槽：apply 返回
+// 409 只是「还没轮到」，driveDeploy 必须继续轮询并在 approved 上重试 apply，
+// 直到 applied——把 409 当成已接受只会让交付停在 approved 直到超时。
+func TestDriveDeployQueuesBehindBusyApply(t *testing.T) {
+	states := []string{
+		busyDeployBody, busyDeployBody,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applied"}}`,
+	}
+	reads, applies := 0, 0
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("X-Deploy-Token") != "deploy-token" || req.Header.Get("Authorization") != "" {
+			t.Errorf("deploy request must use the deploy token, got %v", req.Header)
+		}
+		if req.Method == http.MethodPost {
+			applies++
+			if applies == 1 {
+				return respond(req, http.StatusConflict, `{"success":false,"message":"another apply is in flight"}`), nil
+			}
+			return respond(req, http.StatusAccepted, `{"success":true,"message":"accepted"}`), nil
+		}
+		body := states[min(reads, len(states)-1)]
+		reads++
+		return respond(req, http.StatusOK, body), nil
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	detail, err := driveDeploy(t.Context(), d, "ci-busy", time.Millisecond, 5*time.Second, &out)
+	if err != nil {
+		t.Fatalf("a busy apply must not fail the wait: %v\n%s", err, out.String())
+	}
+	if detail.DeployState() != model.DeployStateApplied {
+		t.Fatalf("must reach the applied terminal state, got %s", detail.DeployState())
+	}
+	if applies != 2 {
+		t.Fatalf("the 409 must be retried on a later approved poll, got %d apply calls", applies)
+	}
+	if reads != 4 {
+		t.Fatalf("expected four polls, got %d", reads)
+	}
+}
+
+// TestAutoApproveAndApplyToleratesBusyApply 批准后 apply 撞上单飞 409 不算失败：
+// 这一步静默交回轮询排队——交付已经批准，等执行槽空出来即可。
+func TestAutoApproveAndApplyToleratesBusyApply(t *testing.T) {
+	pending := `{"success":true,"message":"ok","data":{"delivery_id":"ci-busy",` +
+		`"state":"pending-approval","plan":{"plan_digest":"sha256:ab","steps":[{"name":"switch","action":"modify"}]}}}`
+	var approves int
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/approve"):
+			approves++
+			return respond(req, http.StatusOK, `{"success":true,"message":"ok"}`), nil
+		case strings.HasSuffix(req.URL.Path, "/apply"):
+			return respond(req, http.StatusConflict, `{"success":false,"message":"another apply is in flight"}`), nil
+		default:
+			return respond(req, http.StatusOK, pending), nil
+		}
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	if err := d.autoApproveAndApply(t.Context(), "ci-busy", time.Millisecond, time.Now().Add(5*time.Second), &out); err != nil {
+		t.Fatalf("a busy apply must not fail the approval step: %v\n%s", err, out.String())
+	}
+	if approves != 1 {
+		t.Fatalf("exactly one approve is expected, got %d", approves)
+	}
+	if !strings.Contains(out.String(), "apply queued") {
+		t.Fatalf("the queueing must be visible in the progress:\n%s", out.String())
+	}
+}
