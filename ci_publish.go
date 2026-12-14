@@ -62,7 +62,8 @@ func reusableArtifacts(resolved *model.ResolveResponse, project, channel string,
 
 // publishProject 上传全部产物并请求原站签发版本，随后回读签名清单取真实摘要：
 // 交付引用的每个产物都必须确认已发布，且与本地构建的摘要、大小逐项一致。
-func publishProject(ctx context.Context, cl *client.Client, project, channel, version, commit string, artifacts []builtArtifact, out io.Writer) ([]artifactRef, error) {
+// 回读走读凭据（resolve 端点要求 dist read），上传与签发走发布凭据。
+func publishProject(ctx context.Context, cl, readCl *client.Client, project, channel, version, commit string, artifacts []builtArtifact, out io.Writer) ([]artifactRef, error) {
 	req := model.PublishRequest{
 		Version: version,
 		Provenance: model.Provenance{
@@ -84,7 +85,7 @@ func publishProject(ctx context.Context, cl *client.Client, project, channel, ve
 	if _, err := publishVersion(ctx, cl, project, channel, req); err != nil {
 		return nil, err
 	}
-	resolved, err := cl.LookupVersion(ctx, project, channel, version)
+	resolved, err := readCl.LookupVersion(ctx, project, channel, version)
 	if err != nil {
 		return nil, fmt.Errorf("read back %s/%s/%s: %w", project, channel, version, err)
 	}

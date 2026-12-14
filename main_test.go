@@ -19,6 +19,7 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestRunPublishesSignedRelease(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // 隔离本机真实凭据库，保持测试 hermetic
 	t.Setenv("GRAIL_PUBLISH_TOKEN", "test-token")
 	file := filepath.Join(t.TempDir(), "demo")
 	if err := os.WriteFile(file, []byte("compiled artifact"), 0o600); err != nil {
@@ -95,6 +96,7 @@ func writeArtifact(t *testing.T) string {
 }
 
 func TestRunSkipsSameCommit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GRAIL_PUBLISH_TOKEN", "test-token")
 	t.Setenv("GRAIL_READ_TOKEN", "read-token")
 	file := writeArtifact(t)
@@ -122,6 +124,7 @@ func TestRunSkipsSameCommit(t *testing.T) {
 }
 
 func TestRunForcePublishesSameCommit(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GRAIL_PUBLISH_TOKEN", "test-token")
 	file := writeArtifact(t)
 	calls := 0
@@ -148,6 +151,7 @@ func TestRunForcePublishesSameCommit(t *testing.T) {
 }
 
 func TestRunResolveErrorFailsExplicitly(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GRAIL_PUBLISH_TOKEN", "test-token")
 	file := writeArtifact(t)
 	calls := 0

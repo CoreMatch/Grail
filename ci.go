@@ -401,7 +401,7 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 			rows = append(rows, projectStatus{Project: name, Status: buildStatus(err), Detail: firstLine(err.Error())})
 			continue
 		}
-		refs, err := publishProject(ctx, publishCl, *project.GrailProject, *project.Channel, version, pin.Commit, artifacts, out)
+		refs, err := publishProject(ctx, publishCl, readCl, *project.GrailProject, *project.Channel, version, pin.Commit, artifacts, out)
 		if err != nil {
 			failed = append(failed, name)
 			rows = append(rows, projectStatus{Project: name, Status: statusError, Detail: err.Error()})

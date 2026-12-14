@@ -30,11 +30,19 @@ func publishClient(t *testing.T, origin *fakeOrigin) *client.Client {
 	return cl
 }
 
+// readClient 是回读用的读凭据客户端（resolve 端点要求 dist read）。
+func readClient(t *testing.T, origin *fakeOrigin) *client.Client {
+	t.Helper()
+	cl := client.New("https://origin.test").WithBearer("read-token")
+	cl.HTTP.Transport = origin
+	return cl
+}
+
 func TestPublishProjectUploadsSignsAndReadsBack(t *testing.T) {
 	origin := newFakeOrigin(t)
 	artifact := writeArtifactFile(t, "compiled artifact")
 
-	refs, err := publishProject(t.Context(), publishClient(t, origin), "hrpauth", "release", "ci-1", "abc123", []builtArtifact{artifact}, nil)
+	refs, err := publishProject(t.Context(), publishClient(t, origin), readClient(t, origin), "hrpauth", "release", "ci-1", "abc123", []builtArtifact{artifact}, nil)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -73,7 +81,7 @@ func TestPublishProjectUploadsSignsAndReadsBack(t *testing.T) {
 func TestPublishProjectFailsWhenReadBackIsUnavailable(t *testing.T) {
 	origin := newFakeOrigin(t)
 	origin.readBackStatus = 404
-	_, err := publishProject(t.Context(), publishClient(t, origin), "hrpauth", "release", "ci-1", "abc123",
+	_, err := publishProject(t.Context(), publishClient(t, origin), readClient(t, origin), "hrpauth", "release", "ci-1", "abc123",
 		[]builtArtifact{writeArtifactFile(t, "compiled artifact")}, nil)
 	if err == nil || !strings.Contains(err.Error(), "cannot be read back") {
 		t.Fatalf("a delivery must not reference an unconfirmed artifact, got %v", err)
