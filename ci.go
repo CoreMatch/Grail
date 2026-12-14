@@ -51,6 +51,7 @@ type ciOptions struct {
 	DeliveryID   string
 	Force        bool
 	NoSubmit     bool
+	Jobs         int
 	PollInterval time.Duration
 	WaitTimeout  time.Duration
 }
@@ -82,6 +83,7 @@ func parseCIOptions(args []string) (*ciOptions, error) {
 	deliveryID := flags.String("delivery-id", "", "resume or query an existing delivery instead of submitting")
 	force := flags.Bool("force", false, "re-run even if the build identity is already published; publish from a dirty worktree")
 	noSubmit := flags.Bool("no-submit-delivery", false, "publish only, without submitting a delivery")
+	jobs := flags.Int("jobs", 0, "concurrent repositories for ci all (0 = CPU count, negative = unlimited)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, nil
@@ -103,7 +105,7 @@ func parseCIOptions(args []string) (*ciOptions, error) {
 	opts := &ciOptions{
 		Config: *config, Environment: *environment, Project: *project, Group: *group,
 		Mode: modePublish, Wait: *wait, Approve: *approve, All: all,
-		DeliveryID: *deliveryID, Force: *force, NoSubmit: *noSubmit,
+		DeliveryID: *deliveryID, Force: *force, NoSubmit: *noSubmit, Jobs: *jobs,
 		PollInterval: ciPollInterval, WaitTimeout: ciWaitTimeout,
 	}
 	switch {

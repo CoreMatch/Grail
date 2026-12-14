@@ -31,7 +31,7 @@ is a hard error, never a silent skip.
 grail ci --config delivery.yaml --environment production --project hrpauth
 grail ci --config delivery.yaml --environment production --group backend --wait
 grail ci --config delivery.yaml --environment production --delivery-id ci-… --wait
-grail ci all                      # 在工作区根目录：发现各级 delivery.yaml，逐仓发布并自动批准/应用
+grail ci all                      # 在工作区根目录：发现各级 delivery.yaml，并行发布并自动批准/应用
 grail login                       # 一次性录入并持久化凭据（本地凭据库）
 ```
 
@@ -48,7 +48,30 @@ grail login                       # 一次性录入并持久化凭据（本地�
 | `--delivery-id` | 不构建不提交，按 ID 查询或接续等待已有交付 |
 | `--wait` | 提交后轮询部署状态直到终态，报告结果与所需人工动作 |
 | `--approve` | 配合 `--wait`：遇到 `pending-approval` 自动取当前 plan_digest 批准并 apply，继续轮询到真终态 |
-| `all`（位置参数，须在最前） | 从当前目录向下最多 3 级发现全部 `delivery.yaml`，逐仓执行完整协议；环境缺省 `production`，发布模式自动 `--wait --approve`；没有任何项目声明 `desired` 的纯产物仓自动降级为只发布不提交交付；单仓失败不阻断其余仓库，末尾汇总 |
+| `--jobs` | 配合 `all`：同时运行的仓数。`N>0` 用 N；`N=0` 或不给用 CPU 核数（`runtime.NumCPU()`）；`N<0` 不限并发 |
+| `all`（位置参数，须在最前） | 从当前目录向下最多 3 级发现全部 `delivery.yaml`，**默认并行**执行各仓的完整协议（见下「多仓并行与跨仓顺序」）；环境缺省 `production`，发布模式自动 `--wait --approve`；没有任何项目声明 `desired` 的纯产物仓自动降级为只发布不提交交付；单仓失败不阻断其余仓库，末尾汇总 |
+
+### 多仓并行与跨仓顺序
+
+`grail ci all` 默认把所有仓一起跑（并发上限 = CPU 核数，`--jobs` 可调，`--jobs -1` 不限），
+只有清单显式声明先后时才排队：
+
+```yaml
+after:                      # 可省略：省略即与其他仓并行；单仓执行（--config）时忽略
+  - hrpauth                 # 相对扫描根目录的清单目录
+  - matchcore/MatchCoreArena-Server
+  - Avalon                  # 只写目录名也可以，前提是本次发现里全局唯一
+```
+
+- `after` 的每一项都必须在本次发现的仓里，且不能指向自己；目标认不出、目录名有歧义（多个同名仓）
+  或首尾相接成环，都在起跑前整体报错，一个仓也不跑。
+- 仓内仍按 `depends_on` 的拓扑顺序构建；仓间的顺序只由 `after` 决定，依赖满足即起跑。
+- 每仓的进度先进各自的缓冲，跑完再整块刷出（保留 `===== [i/n] label =====` 头），
+  并行时输出不交错；末尾汇总始终按发现顺序列出全部仓的 `ok` / `failed`。
+- 某仓失败不影响它下游的仓继续跑（与单仓失败不阻断其余仓库同口径）；`Ctrl-C` 取消后已起跑的仓收尾，
+  没起跑的在汇总里记为 `not run`。
+- 编排面的 apply 是单飞的：并行时后到的仓会撞上 409，Grail 把它当作「排队」而不是失败，
+  继续在 `approved` 上重试直到 `applied`，不会把交付卡在已批准状态。
 
 ### 凭据：一次录入，自动持久化
 
@@ -109,6 +132,7 @@ Grail CI 不轻信原站的回复。`POST /v1/deliveries` 与 `GET /v1/deliverie
 ### delivery.yaml
 
 ```yaml
+after: []                                 # 可省略：`grail ci all` 里本仓必须排在其后的其他仓，见上
 projects:
   hrpauth:
     repo: ../hrpauth/Armorial-Core        # 相对配置文件所在目录
@@ -162,6 +186,8 @@ environments:
   `constraints`（`change_scope`、`required_capabilities` 非空，`approval_required` 必须显式声明）、环境的 `env_manifest`。
   `--no-submit-delivery` 与 `--delivery-id` 模式不要求这些拓扑字段。
 - `depends_on` 只能引用已声明的项目，不得自引用、不得重复、不得成环；`groups` 的成员必须存在。
+- 顶层 `after` 只在 `grail ci all` 里生效（单仓执行时忽略）：每一项必须是本次发现的某个清单目录
+  （相对扫描根的路径，或全局唯一的目录名），不得自引用、不得成环，否则起跑前整体报错。
 - `environments.*.grail_base_url`（以及非空的 `cupbearer_base_url`）必须是 HTTP(S) origin。
 - `environments.*.root_public_key` 可省略；给出时必须能解码成 ed25519 根公钥，否则报「不是钉住的原站根公钥」。
 

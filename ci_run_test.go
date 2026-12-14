@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -822,5 +824,326 @@ func TestCIAllDowngradesArtifactsOnlyRepo(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "artifacts-only repo (no desired declared)") {
 		t.Fatalf("the downgrade must be reported:\n%s", out.String())
+	}
+}
+
+// TestCIAllOrdering 直测跨仓顺序的纯函数：after 目标解析、歧义与未知目标、
+// 自引用、环检测，以及依赖先行的确定性拓扑序。
+func TestCIAllOrdering(t *testing.T) {
+	cases := []struct {
+		name      string
+		labels    []string
+		declared  map[string][]string
+		wantDeps  map[string][]string
+		wantOrder []string
+		wantErr   string
+	}{
+		{
+			name:   "没有声明就谁也不等",
+			labels: []string{"api", "core", "web"},
+			wantDeps: map[string][]string{
+				"api": nil, "core": nil, "web": nil,
+			},
+			wantOrder: []string{"api", "core", "web"},
+		},
+		{
+			name:   "按扫描根路径匹配",
+			labels: []string{"api", "core", "matchcore/MatchCoreArena-Server"},
+			declared: map[string][]string{
+				"api": {"matchcore/MatchCoreArena-Server"},
+			},
+			wantDeps: map[string][]string{
+				"api": {"matchcore/MatchCoreArena-Server"}, "core": nil, "matchcore/MatchCoreArena-Server": nil,
+			},
+			// 依赖排在依赖方之前，哪怕依赖的字典序更靠后。
+			wantOrder: []string{"matchcore/MatchCoreArena-Server", "api", "core"},
+		},
+		{
+			name:   "只写目录名且全局唯一也认",
+			labels: []string{"hrpauth", "matchcore/MatchCoreArena-Server"},
+			declared: map[string][]string{
+				"hrpauth": {"MatchCoreArena-Server"},
+			},
+			wantDeps: map[string][]string{
+				"hrpauth": {"matchcore/MatchCoreArena-Server"}, "matchcore/MatchCoreArena-Server": nil,
+			},
+			wantOrder: []string{"matchcore/MatchCoreArena-Server", "hrpauth"},
+		},
+		{
+			name:   "路径写法归一并去重",
+			labels: []string{"core", "web"},
+			declared: map[string][]string{
+				"web": {"./core", "core/", " core "},
+			},
+			wantDeps:  map[string][]string{"core": nil, "web": {"core"}},
+			wantOrder: []string{"core", "web"},
+		},
+		{
+			name:     "指向没发现的仓",
+			labels:   []string{"core", "web"},
+			declared: map[string][]string{"web": {"ghost"}},
+			wantErr:  "is not a discovered delivery.yaml directory",
+		},
+		{
+			name:     "目录名有歧义",
+			labels:   []string{"matchcore/svc", "rp/svc", "web"},
+			declared: map[string][]string{"web": {"svc"}},
+			wantErr:  "matches 2 repos",
+		},
+		{
+			name:     "自己等自己",
+			labels:   []string{"core", "web"},
+			declared: map[string][]string{"core": {"core"}},
+			wantErr:  "names itself",
+		},
+		{
+			name:     "成环",
+			labels:   []string{"a", "b", "c"},
+			declared: map[string][]string{"a": {"b"}, "b": {"a"}, "c": nil},
+			wantErr:  "cycle",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			graph, err := buildRepoGraph(tc.labels, tc.declared)
+			if err == nil {
+				// 环要到拓扑排序时才暴露。
+				_, err = validateDAG(graph)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected an error naming %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("graph: %v", err)
+			}
+			order, err := validateDAG(graph)
+			if err != nil {
+				t.Fatalf("topo: %v", err)
+			}
+			if !reflect.DeepEqual(graph, tc.wantDeps) {
+				t.Fatalf("unexpected dependencies:\n got %v\nwant %v", graph, tc.wantDeps)
+			}
+			if !reflect.DeepEqual(order, tc.wantOrder) {
+				t.Fatalf("unexpected schedule order:\n got %v\nwant %v", order, tc.wantOrder)
+			}
+		})
+	}
+}
+
+// TestReadDeclaredAfter 验证建图前的轻量读取：旧清单不受影响，after 的列表形态
+// 能读出来，写错形状或清单读不出来都按约定处理。
+func TestReadDeclaredAfter(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	// 没有 after 的既有清单：不声明顺序，也不报错。
+	plain, err := readDeclaredAfter(write("plain.yaml", "projects:\n  core: {}\n"))
+	if err != nil || plain != nil {
+		t.Fatalf("a config without after must declare nothing: %v %v", plain, err)
+	}
+	listed, err := readDeclaredAfter(write("list.yaml", "after:\n  - core\n  - matchcore/arena\nprojects: {}\n"))
+	if err != nil || !reflect.DeepEqual(listed, []string{"core", "matchcore/arena"}) {
+		t.Fatalf("the after list must survive: %v %v", listed, err)
+	}
+	// 空列表与空条目等同于没声明。
+	empty, err := readDeclaredAfter(write("empty.yaml", "after: []\nprojects: {}\n"))
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("an empty after list declares nothing: %v %v", empty, err)
+	}
+	// 写成标量会被误读成「没有顺序」，必须当场报错。
+	if _, err := readDeclaredAfter(write("scalar.yaml", "after: core\nprojects: {}\n")); err == nil ||
+		!strings.Contains(err.Error(), "after must be a list") {
+		t.Fatalf("a scalar after must fail loudly, got %v", err)
+	}
+	// 读不出来的清单不在这里判死刑：真正的错误由每仓的完整加载报出。
+	if got, err := readDeclaredAfter(filepath.Join(dir, "missing.yaml")); got != nil || err != nil {
+		t.Fatalf("an unreadable config must read as no ordering: %v %v", got, err)
+	}
+}
+
+// ciAllRepo 描述多仓端到端测试树里的一个仓。
+type ciAllRepo struct {
+	label string   // 清单目录相对扫描根的路径
+	name  string   // 项目名
+	after []string // 跨仓顺序声明
+}
+
+// newCIAllTree 搭出 `grail ci all` 的多仓工作区：每个仓有自己的 delivery.yaml，
+// 仓库统一放在 root/repos/<name>，构建命令把项目名追加进共享的 order.log，
+// 跨仓先后因此可以直接从文件里读出来断言。
+func newCIAllTree(t *testing.T, repos []ciAllRepo) *workspace {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // 隔离本机真实凭据库，保持测试 hermetic
+	root := t.TempDir()
+	w := &workspace{root: root, orderLog: filepath.Join(root, "order.log")}
+	initRepoAt(t, filepath.Join(root, "env"), false, map[string]string{"production.yaml": "services: []\n"})
+	for i, repo := range repos {
+		initRepoAt(t, filepath.Join(root, "repos", repo.name), false, nil)
+		dir := filepath.Join(root, filepath.FromSlash(repo.label))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var body strings.Builder
+		if len(repo.after) > 0 {
+			body.WriteString("after:\n")
+			for _, target := range repo.after {
+				body.WriteString(fmt.Sprintf("  - %q\n", target))
+			}
+		}
+		body.WriteString("projects:\n  " + repo.name + ":\n")
+		body.WriteString("    repo: ../repos/" + repo.name + "\n")
+		body.WriteString("    git_repo: CoreMatch/" + repo.name + "\n")
+		body.WriteString("    service_id: " + repo.name + "-core\n")
+		body.WriteString("    grail_project: " + repo.name + "\n")
+		body.WriteString("    channel: release\n    build:\n      check:\n        - \"true\"\n")
+		build := fmt.Sprintf("echo %s >> %s && mkdir -p dist && printf %%s %s-binary > dist/%s", repo.name, w.orderLog, repo.name, repo.name)
+		body.WriteString("      build:\n")
+		body.WriteString(fmt.Sprintf("        - %q\n", build))
+		body.WriteString("      platforms: [linux-amd64]\n      artifacts:\n")
+		body.WriteString(fmt.Sprintf("        - resource: %s\n          path: dist/%s\n          platform: linux-amd64\n", repo.name, repo.name))
+		body.WriteString("    depends_on: []\n    desired:\n      manager: aapanel\n")
+		body.WriteString(fmt.Sprintf("      install_root: /www/wwwroot/%s\n", repo.name))
+		body.WriteString(fmt.Sprintf("      binary_name: %s\n      panel_name: %s\n", repo.name, repo.name))
+		body.WriteString(fmt.Sprintf("      ports: [{name: http, port: %d}]\n", 2790+i))
+		body.WriteString("      health: {kind: http, target: /healthz, expect_status: 200}\n")
+		body.WriteString("    constraints:\n      change_scope: [binary]\n      required_capabilities: [read, stop, start]\n      approval_required: false\n")
+		body.WriteString("environments:\n  production:\n")
+		body.WriteString("    grail_base_url: https://origin.test\n")
+		body.WriteString("    cupbearer_base_url: https://deploy.test\n")
+		body.WriteString("    env_manifest: ../env/production.yaml\n")
+		if err := os.WriteFile(filepath.Join(dir, deliveryConfigName), []byte(body.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w
+}
+
+// appliedDeploy 是「一见就 applied」的编排面替身：端到端并行用例只验证交付协议
+// 跑通与顺序约束，批准/应用状态机另有专测。无共享状态，可并发使用。
+func appliedDeploy() roundTripFunc {
+	return func(req *http.Request) (*http.Response, error) {
+		id := strings.TrimPrefix(req.URL.Path, "/api/v1/deploy/deliveries/")
+		return respond(req, http.StatusOK, `{"success":true,"message":"ok","data":{"delivery_id":"`+id+`","state":"applied"}}`), nil
+	}
+}
+
+// ciAllBlock 取出 `grail ci all` 输出里某个仓的整块进度（从它的头到下一个头）。
+func ciAllBlock(t *testing.T, out, header string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(out, header)
+	if !found {
+		t.Fatalf("the output must carry the header %q:\n%s", header, out)
+	}
+	block, _, _ := strings.Cut(rest, "\n===== [")
+	return block
+}
+
+// TestCIAllRunsReposInParallelHonouringAfter 端到端验证并行全量：无依赖的仓一起跑，
+// 声明 after 的仓排在依赖之后；每仓输出整块刷出不交错；汇总按发现顺序列出全部仓。
+// 顺序不安全的配置错误（未知目标、成环）必须在碰任何仓之前就报错。
+func TestCIAllRunsReposInParallelHonouringAfter(t *testing.T) {
+	t.Setenv("GRAIL_PUBLISH_TOKEN", "publish-token")
+	t.Setenv("GRAIL_READ_TOKEN", "read-token")
+	t.Setenv("CUPBEARER_DEPLOY_TOKEN", "deploy-token")
+	shared := []ciAllRepo{
+		{label: "base", name: "base"},
+		{label: "free", name: "free"},
+		{label: "locked", name: "locked", after: []string{"base"}},
+	}
+
+	for _, run := range []struct {
+		name string
+		args []string
+	}{
+		{name: "默认并行", args: nil},
+		{name: "jobs 1 串行", args: []string{"--jobs", "1"}},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			w := newCIAllTree(t, shared)
+			origin := newFakeOrigin(t)
+			transport := ciTransport{origin: origin, deploy: appliedDeploy()}
+			t.Chdir(w.root)
+			var out bytes.Buffer
+			if err := runCI(t.Context(), append([]string{"all"}, run.args...), transport, &out); err != nil {
+				t.Fatalf("grail ci all: %v\n%s", err, out.String())
+			}
+			text := out.String()
+			// 汇总按发现顺序（清单路径排序）列出全部仓，且都是 ok。
+			for i, label := range []string{"base", "free", "locked"} {
+				if !strings.Contains(text, fmt.Sprintf("%-32s %s", label, "ok")) {
+					t.Fatalf("repo %s must be reported ok in the summary:\n%s", label, text)
+				}
+				if !strings.Contains(text, fmt.Sprintf("===== [%d/3] %s =====", i+1, label)) {
+					t.Fatalf("repo %s must keep its discovery-order header:\n%s", label, text)
+				}
+			}
+			// 每仓一块：自己的构建行在里面，别仓的不在。
+			block := ciAllBlock(t, text, "===== [1/3] base =====")
+			if !strings.Contains(block, "echo base >>") || strings.Contains(block, "echo free >>") ||
+				strings.Contains(block, "echo locked >>") {
+				t.Fatalf("per-repo progress must not interleave:\n%s", text)
+			}
+			_, _, publishes, submits := origin.snapshot()
+			if len(publishes) != 3 || len(submits) != 3 {
+				t.Fatalf("every repo must publish and submit: %d/%d\n%s", len(publishes), len(submits), text)
+			}
+			order, err := os.ReadFile(w.orderLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			built := strings.Fields(string(order))
+			if len(built) != 3 {
+				t.Fatalf("all three repos must have built, got %v", built)
+			}
+			base, locked := slices.Index(built, "base"), slices.Index(built, "locked")
+			if base < 0 || locked < 0 || base > locked {
+				t.Fatalf("after: must keep base ahead of locked, got %v", built)
+			}
+			if len(run.args) > 0 && !reflect.DeepEqual(built, []string{"base", "free", "locked"}) {
+				t.Fatalf("--jobs 1 must run the topological order strictly, got %v", built)
+			}
+		})
+	}
+
+	for _, broken := range []struct {
+		name    string
+		repos   []ciAllRepo
+		wantErr string
+	}{
+		{
+			name:    "未知目标",
+			repos:   []ciAllRepo{{label: "core", name: "core", after: []string{"ghost"}}},
+			wantErr: "ghost",
+		},
+		{
+			name:    "成环",
+			repos:   []ciAllRepo{{label: "a", name: "alpha", after: []string{"b"}}, {label: "b", name: "beta", after: []string{"a"}}},
+			wantErr: "cycle",
+		},
+	} {
+		t.Run("配置错误_"+broken.name, func(t *testing.T) {
+			w := newCIAllTree(t, broken.repos)
+			origin := newFakeOrigin(t)
+			transport := ciTransport{origin: origin, deploy: appliedDeploy()}
+			t.Chdir(w.root)
+			var out bytes.Buffer
+			err := runCI(t.Context(), []string{"all"}, transport, &out)
+			if err == nil || !strings.Contains(err.Error(), broken.wantErr) {
+				t.Fatalf("a broken after declaration must fail with %q, got %v\n%s", broken.wantErr, err, out.String())
+			}
+			if calls, uploads, publishes, submits := origin.snapshot(); len(calls)+len(uploads)+len(publishes)+len(submits) != 0 {
+				t.Fatalf("a broken graph must not run any repo: %v", calls)
+			}
+		})
 	}
 }

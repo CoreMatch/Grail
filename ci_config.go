@@ -25,6 +25,10 @@ type deliveryConfig struct {
 	Projects     map[string]*projectConfig     `yaml:"projects"`
 	Groups       map[string][]string           `yaml:"groups"`
 	Environments map[string]*environmentConfig `yaml:"environments"`
+	// After 是本仓在 `grail ci all` 里必须排在其后的其他仓：值为相对扫描根目录的
+	// 清单目录标签（如 hrpauth、matchcore/MatchCoreArena-Server），也接受全局唯一
+	// 的目录名。只声明跨仓顺序，单仓执行（--config/--project/--group）时忽略。
+	After []string `yaml:"after"`
 }
 
 type projectConfig struct {
