@@ -482,14 +482,89 @@ func TestAutoApproveAndApplyToleratesBusyApply(t *testing.T) {
 	})
 	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
 	var out bytes.Buffer
-	if err := d.autoApproveAndApply(t.Context(), "ci-busy", time.Millisecond, time.Now().Add(5*time.Second), &out); err != nil {
+	st := &applyDrive{backoff: time.Millisecond}
+	if err := d.autoApproveAndApply(t.Context(), "ci-busy", time.Millisecond, time.Now().Add(5*time.Second), &out, st); err != nil {
 		t.Fatalf("a busy apply must not fail the approval step: %v\n%s", err, out.String())
+	}
+	if st.nextApply.IsZero() {
+		t.Fatal("a busy apply must arm the queue backoff")
 	}
 	if approves != 1 {
 		t.Fatalf("exactly one approve is expected, got %d", approves)
 	}
 	if !strings.Contains(out.String(), "apply queued") {
 		t.Fatalf("the queueing must be visible in the progress:\n%s", out.String())
+	}
+}
+
+// TestAutoApproveSkipsDuplicateApproveForSamePlan 计划指纹没变就不再重复
+// approve：节点把批准做成幂等计数，但每次 approve 都在节点侧同步重导一遍计划
+// （实测 5 秒以上），轮询期内反复重批就是有效段里最大的一笔 churn。
+func TestAutoApproveSkipsDuplicateApproveForSamePlan(t *testing.T) {
+	pending := `{"success":true,"message":"ok","data":{"delivery_id":"ci-dup",` +
+		`"state":"pending-approval","plan":{"plan_digest":"sha256:ab","steps":[{"name":"switch","action":"modify"}]}}}`
+	var approves, applies int
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/approve"):
+			approves++
+			return respond(req, http.StatusOK, `{"success":true,"message":"ok"}`), nil
+		case strings.HasSuffix(req.URL.Path, "/apply"):
+			applies++
+			return respond(req, http.StatusAccepted, `{"success":true,"message":"accepted"}`), nil
+		default:
+			return respond(req, http.StatusOK, pending), nil
+		}
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	st := &applyDrive{backoff: time.Millisecond, approvedDigest: "sha256:ab"}
+	if err := d.autoApproveAndApply(t.Context(), "ci-dup", time.Millisecond, time.Now().Add(5*time.Second), &out, st); err != nil {
+		t.Fatalf("re-driving an approved plan must succeed: %v\n%s", err, out.String())
+	}
+	if approves != 0 {
+		t.Fatalf("the same plan digest must not be approved twice, got %d approves", approves)
+	}
+	if applies != 1 {
+		t.Fatalf("apply must still be retried, got %d applies", applies)
+	}
+
+	// 退避窗口内连批准探针都不打：整次调用零上游请求。
+	st.noteBusy(time.Millisecond)
+	readsBefore := approves + applies
+	if err := d.autoApproveAndApply(t.Context(), "ci-dup", time.Millisecond, time.Now().Add(5*time.Second), &out, st); err != nil {
+		t.Fatalf("backoff window must be a silent no-op: %v", err)
+	}
+	if approves+applies != readsBefore {
+		t.Fatal("no upstream call may happen inside the backoff window")
+	}
+}
+
+// TestApplyDriveBackoffGrowsAndResets 排队退避：每次撞 409 翻倍、不低于轮询
+// 节奏、封顶上限；apply 受理后恢复常态节奏。
+func TestApplyDriveBackoffGrowsAndResets(t *testing.T) {
+	interval := 2 * time.Second
+	st := applyDrive{backoff: interval}
+	want := []time.Duration{4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second,
+		applyBackoffCap, applyBackoffCap}
+	for i, exp := range want {
+		st.noteBusy(interval)
+		if st.backoff != exp {
+			t.Fatalf("backoff after busy %d = %s, want %s", i+1, st.backoff, exp)
+		}
+		if !st.nextApply.After(time.Now()) {
+			t.Fatalf("busy %d must push nextApply into the future", i+1)
+		}
+	}
+	st.reset(interval)
+	if st.backoff != interval || !st.nextApply.IsZero() {
+		t.Fatalf("reset must restore the steady cadence, got %+v", st)
+	}
+	// 轮询节奏比上限还大时，退避不得倒退到节奏之下。
+	st = applyDrive{backoff: 2 * time.Minute}
+	st.noteBusy(2 * time.Minute)
+	if st.backoff != applyBackoffCap && st.backoff != 2*time.Minute {
+		t.Fatalf("backoff must never drop below the poll interval, got %s", st.backoff)
 	}
 }
 

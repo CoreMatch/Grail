@@ -478,30 +478,39 @@ func (d *deployClient) currentPlanDigest(ctx context.Context, deliveryID string,
 
 // autoApproveAndApply 自动走完 pending-approval 的升级协议：取当前 plan_digest、
 // 批准（409 换新摘要重试一次）、触发 apply，然后交回 driveDeploy 继续轮询。
-// apply 撞上单飞 409 不算失败：本仓已批准，等执行槽空出来即可。
-func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time, out io.Writer) error {
+// 指纹与上次批准成功时相同就不再重批，只重试 apply；apply 撞上单飞 409 转入
+// 指数退避（本仓已批准，等执行槽空出来即可），漂移则清空绑定指纹强制重批。
+func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time, out io.Writer, st *applyDrive) error {
+	if time.Now().Before(st.nextApply) {
+		return nil // 排队退避窗口内，连批准探针都不打
+	}
 	digest, err := d.currentPlanDigest(ctx, deliveryID, interval, deadline)
 	if err != nil {
 		return err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		code, fresh, aerr := d.approve(ctx, deliveryID, digest, "auto-approved by grail ci")
-		if aerr != nil {
-			return fmt.Errorf("approve delivery %s: %w", deliveryID, aerr)
+	if st.approvedDigest != digest {
+		for attempt := 0; attempt < 2; attempt++ {
+			code, fresh, aerr := d.approve(ctx, deliveryID, digest, "auto-approved by grail ci")
+			if aerr != nil {
+				return fmt.Errorf("approve delivery %s: %w", deliveryID, aerr)
+			}
+			progressf(out, "  approve http %d (plan %s)\n", code, digest)
+			if fresh == "" {
+				break
+			}
+			digest = fresh
 		}
-		progressf(out, "  approve http %d (plan %s)\n", code, digest)
-		if fresh == "" {
-			break
-		}
-		digest = fresh
+		st.approvedDigest = digest
 	}
 	if err := d.apply(ctx, deliveryID); err != nil {
-		// 排队：执行槽被别人占着，交回 driveDeploy 继续轮询，下一轮 approved 再试。
+		// 排队：执行槽被别人占着，退避后交回 driveDeploy 继续轮询，下一轮再试。
 		if errors.Is(err, errApplyBusy) {
-			progressf(out, "  apply queued: another apply is in flight\n")
+			st.noteBusy(interval)
+			progressf(out, "  apply queued: another apply is in flight (back off %s)\n", st.backoff)
 			return nil
 		}
 		if isDriftRejection(err) {
+			st.approvedDigest = ""
 			progressf(out, "  apply rejected: plan drifted since approval, re-approving next round\n")
 			return nil
 		}
@@ -511,9 +520,42 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 	return nil
 }
 
+// applyDrive 是单条交付跨轮询的本地驱动状态：批准已绑定在哪个计划指纹上、
+// 排队退避到期前最早何时再打 apply。计划指纹没变就不重复 approve——节点把
+// 批准做成幂等计数，但每次 approve 都在节点侧同步重导一遍计划，纯烧钱。
+type applyDrive struct {
+	approvedDigest string
+	nextApply      time.Time
+	backoff        time.Duration
+}
+
+// applyBackoffCap 是排队退避的增长上限：节点单飞串行十来个交付，每个跑完
+// 一轮才有空位，退避到上限后转为恒定节奏重试。
+const applyBackoffCap = time.Minute
+
+// noteBusy 记一次撞 409：退避时长翻倍（不低于轮询节奏、不高于上限），并给出
+// 下次允许打 apply 的最早时间。
+func (st *applyDrive) noteBusy(base time.Duration) {
+	next := st.backoff * 2
+	if next > applyBackoffCap {
+		next = applyBackoffCap
+	}
+	if next < base {
+		next = base
+	}
+	st.backoff = next
+	st.nextApply = time.Now().Add(next)
+}
+
+// reset 在 apply 被受理（202）后恢复常态节奏。
+func (st *applyDrive) reset(base time.Duration) {
+	st.backoff = base
+	st.nextApply = time.Time{}
+}
+
 // driveDeploy 在 waitForDeploy 的基础上加入自动批准/应用：pending-approval 时
-// 走 autoApproveAndApply，approved 时重试 apply（单飞被占就排队再试），直到
-// applied/failed/rejected 等真终态。
+// 走 autoApproveAndApply，approved 时按退避节奏重试 apply（单飞被占就指数退避
+// 排队再试），直到 applied/failed/rejected 等真终态。
 // deadline 前的 404 视为交付尚未被编排面发现，deadline 前的瞬时连接故障视为
 // 编排面在重启，两者都继续轮询而不是报废交付。
 // 重批不设轮数上限：多仓并行时编排面串行 apply，每次别仓 apply 完成都会让
@@ -522,6 +564,7 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
 	var last model.DeployDeliveryDetail
+	st := applyDrive{backoff: interval}
 	for {
 		detail, err := d.status(ctx, deliveryID)
 		if err != nil {
@@ -538,37 +581,57 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 			last = detail
 			state := detail.DeployState()
 			progressf(out, "  deploy state: %s\n", state)
-			if state == model.DeployStatePendingApproval {
-				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out); err != nil {
+			switch {
+			case state == model.DeployStatePendingApproval:
+				// 批准/应用轮照常走，但不再 continue 空转：统一落到轮询节流。
+				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out, &st); err != nil {
 					if transientDeployErr(err) && time.Now().Before(deadline) {
 						progressf(out, "  approve/apply round interrupted: %v (retrying)\n", err)
 					} else {
 						return detail, err
 					}
 				}
-				continue
-			}
-			if state == model.DeployStateApproved {
+			case state == model.DeployStateApproved:
 				// approved 却不是 applying：要么 apply 从没送达（含在途被连接故障
 				// 吞掉），要么上一笔在途时被单飞挡回，要么批准因漂移作废。
-				// 重试一次——受理、排队、瞬时失败、漂移退回都继续轮询（排队语义），
-				// 不能让并行交付停在 approved 直到超时。不 continue，照走轮询节流。
-				if err := d.apply(ctx, deliveryID); err != nil &&
-					!errors.Is(err, errApplyBusy) && !transientDeployErr(err) && !isDriftRejection(err) {
-					return detail, fmt.Errorf("apply delivery %s: %w", deliveryID, err)
+				// 排队退避窗口内先不打，出窗再试——受理、排队、瞬时失败、漂移
+				// 退回都继续轮询（排队语义），不能让并行交付停在 approved 直到超时。
+				if !time.Now().Before(st.nextApply) {
+					if err := d.apply(ctx, deliveryID); err != nil {
+						switch {
+						case errors.Is(err, errApplyBusy):
+							st.noteBusy(interval)
+							progressf(out, "  apply queued: another apply is in flight (back off %s)\n", st.backoff)
+						case isDriftRejection(err):
+							st.approvedDigest = "" // 批准绑定作废，重批前必须拿新指纹
+						case transientDeployErr(err):
+						default:
+							return detail, fmt.Errorf("apply delivery %s: %w", deliveryID, err)
+						}
+					} else {
+						st.reset(interval)
+						progressf(out, "  apply requested\n")
+					}
 				}
-			}
-			if model.DeployTerminal(state) {
+			case model.DeployTerminal(state):
 				return detail, nil
 			}
 		}
 		if !time.Now().Before(deadline) {
 			return last, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, last.DeployState())
 		}
+		// 排队退避窗口内把睡眠拉长到退避到期，busy 期间不做无效轮询。
+		wait := interval
+		if until := time.Until(st.nextApply); until > wait {
+			wait = until
+		}
+		if rem := time.Until(deadline); wait > rem {
+			wait = rem
+		}
 		select {
 		case <-ctx.Done():
 			return last, ctx.Err()
-		case <-time.After(interval):
+		case <-time.After(wait):
 		}
 	}
 }
