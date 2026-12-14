@@ -492,3 +492,86 @@ func TestAutoApproveAndApplyToleratesBusyApply(t *testing.T) {
 		t.Fatalf("the queueing must be visible in the progress:\n%s", out.String())
 	}
 }
+
+// TestDriveDeploySurvivesDeployAPIBlip Cupbearer 自更新重启会把在途轮询连接打断
+// （EOF/拒连）：这是瞬时故障不是交付失败，driveDeploy 必须继续轮询到终态。
+func TestDriveDeploySurvivesDeployAPIBlip(t *testing.T) {
+	states := []string{
+		busyDeployBody,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applied"}}`,
+	}
+	reads, blips := 0, 0
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			return respond(req, http.StatusAccepted, `{"success":true,"message":"accepted"}`), nil
+		}
+		if blips == 0 { // 第一次状态查询正好落在编排面重启窗口里。
+			blips++
+			return nil, io.ErrUnexpectedEOF
+		}
+		body := states[min(reads, len(states)-1)]
+		reads++
+		return respond(req, http.StatusOK, body), nil
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	detail, err := driveDeploy(t.Context(), d, "ci-busy", time.Millisecond, 5*time.Second, &out)
+	if err != nil {
+		t.Fatalf("a transient outage must not abandon the delivery: %v\n%s", err, out.String())
+	}
+	if detail.DeployState() != model.DeployStateApplied {
+		t.Fatalf("must reach applied, got %s", detail.DeployState())
+	}
+	if !strings.Contains(out.String(), "deploy api blip") {
+		t.Fatalf("the tolerated blip must be visible in the progress:\n%s", out.String())
+	}
+}
+
+// TestDriveDeployReapprovesAfterDrift 并行交付下计划可能因漂移作废批准（apply 400）：
+// 编排面把交付退回 pending-approval，driveDeploy 要用新摘要重新批准再应用。
+func TestDriveDeployReapprovesAfterDrift(t *testing.T) {
+	approved := busyDeployBody
+	pending := `{"success":true,"message":"ok","data":{"delivery_id":"ci-busy",` +
+		`"state":"pending-approval","plan":{"plan_digest":"sha256:cd","steps":[{"name":"switch","action":"modify"}]}}}`
+	states := []string{
+		approved,
+		pending, pending, // 漂移后的回合：pending 状态与 currentPlanDigest 各读一次。
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applied"}}`,
+	}
+	reads, applies := 0, 0
+	var approvedDigests []string
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/approve"):
+			raw, _ := io.ReadAll(req.Body)
+			approvedDigests = append(approvedDigests, string(raw))
+			return respond(req, http.StatusOK, `{"success":true,"message":"ok"}`), nil
+		case strings.HasSuffix(req.URL.Path, "/apply"):
+			applies++
+			if applies == 1 {
+				return respond(req, http.StatusBadRequest,
+					`{"success":false,"message":"plan changed since it was approved (drift); approval invalidated, re-approve plan sha256:cd",`+
+						`"data":{"plan_digest":"sha256:cd"}}`), nil
+			}
+			return respond(req, http.StatusAccepted, `{"success":true,"message":"accepted"}`), nil
+		default:
+			body := states[min(reads, len(states)-1)]
+			reads++
+			return respond(req, http.StatusOK, body), nil
+		}
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	detail, err := driveDeploy(t.Context(), d, "ci-busy", time.Millisecond, 5*time.Second, &out)
+	if err != nil {
+		t.Fatalf("a drift rejection must trigger re-approval, not fail: %v\n%s", err, out.String())
+	}
+	if detail.DeployState() != model.DeployStateApplied {
+		t.Fatalf("must reach applied, got %s", detail.DeployState())
+	}
+	if len(approvedDigests) != 1 || !strings.Contains(approvedDigests[0], "sha256:cd") {
+		t.Fatalf("the re-approval must quote the fresh plan digest, got %v", approvedDigests)
+	}
+}

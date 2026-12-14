@@ -400,6 +400,24 @@ func (d *deployClient) ping(ctx context.Context) error {
 	return nil
 }
 
+// transientDeployErr 判定编排面错误是否为瞬时故障——连接被拒、EOF、超时这类
+// 到不了 HTTP 状态层的失败。交付仍排在编排面队列里，未过截止时间就该继续轮询
+// 等待：Cupbearer 自更新重启的那几十秒不能报废一批已受理的并行交付。
+func transientDeployErr(err error) bool {
+	var he *client.HTTPError
+	return err != nil && !errors.As(err, &he)
+}
+
+// isDriftRejection 识别 apply 被"计划已漂移、批准作废"（400）挡回：编排面会把
+// 交付退回 pending-approval，随后的轮询回合自然用新摘要重新批准，不必报废交付。
+func isDriftRejection(err error) bool {
+	var he *client.HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(he.Snippet, "plan changed since it was approved")
+}
+
 // approve 批准当前计划（POST .../approve）。409 且响应给出不同的最新 plan_digest
 // 时不报错，而是把新摘要返回给调用方换摘要重试；其余失败照常报错。
 func (d *deployClient) approve(ctx context.Context, deliveryID, planDigest, comment string) (int, string, error) {
@@ -483,6 +501,10 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 			progressf(out, "  apply queued: another apply is in flight\n")
 			return nil
 		}
+		if isDriftRejection(err) {
+			progressf(out, "  apply rejected: plan drifted since approval, re-approving next round\n")
+			return nil
+		}
 		return fmt.Errorf("apply delivery %s: %w", deliveryID, err)
 	}
 	progressf(out, "  apply requested\n")
@@ -492,7 +514,8 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 // driveDeploy 在 waitForDeploy 的基础上加入自动批准/应用：pending-approval 时
 // 走 autoApproveAndApply，approved 时重试 apply（单飞被占就排队再试），直到
 // applied/failed/rejected 等真终态。
-// deadline 前的 404 视为交付尚未被编排面发现，继续轮询。
+// deadline 前的 404 视为交付尚未被编排面发现，deadline 前的瞬时连接故障视为
+// 编排面在重启，两者都继续轮询而不是报废交付。
 func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
 	approvalRounds := 0
@@ -501,7 +524,12 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 		detail, err := d.status(ctx, deliveryID)
 		if err != nil {
 			var he *client.HTTPError
-			if !errors.As(err, &he) || he.Status != http.StatusNotFound || !time.Now().Before(deadline) {
+			switch {
+			case transientDeployErr(err) && time.Now().Before(deadline):
+				progressf(out, "  deploy api blip: %v (retrying)\n", err)
+			case errors.As(err, &he) && he.Status == http.StatusNotFound && time.Now().Before(deadline):
+				// 编排面尚未发现这笔交付，等下一轮。
+			default:
 				return last, err
 			}
 		} else {
@@ -512,17 +540,24 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 				if approvalRounds >= 3 {
 					return detail, fmt.Errorf("delivery %s is still pending approval after %d auto approve/apply rounds", deliveryID, approvalRounds)
 				}
-				approvalRounds++
 				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out); err != nil {
-					return detail, err
+					if transientDeployErr(err) && time.Now().Before(deadline) {
+						progressf(out, "  approve/apply round interrupted: %v (retrying)\n", err)
+					} else {
+						return detail, err
+					}
+				} else {
+					approvalRounds++
 				}
 				continue
 			}
 			if state == model.DeployStateApproved {
-				// approved 却不是 applying：要么 apply 从没送达，要么上一笔在途时被
-				// 单飞挡回。重试一次——受理或 409 都继续轮询（排队语义），
+				// approved 却不是 applying：要么 apply 从没送达（含在途被连接故障
+				// 吞掉），要么上一笔在途时被单飞挡回，要么批准因漂移作废。
+				// 重试一次——受理、排队、瞬时失败、漂移退回都继续轮询（排队语义），
 				// 不能让并行交付停在 approved 直到超时。不 continue，照走轮询节流。
-				if err := d.apply(ctx, deliveryID); err != nil && !errors.Is(err, errApplyBusy) {
+				if err := d.apply(ctx, deliveryID); err != nil &&
+					!errors.Is(err, errApplyBusy) && !transientDeployErr(err) && !isDriftRejection(err) {
 					return detail, fmt.Errorf("apply delivery %s: %w", deliveryID, err)
 				}
 			}
@@ -541,22 +576,26 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 	}
 }
 
-// waitForDeploy 轮询部署状态直到终态或超时；超时与查询失败都显式报错，
-// 并带上交付 ID 以便用 --delivery-id 接续查询。
+// waitForDeploy 轮询部署状态直到终态或超时；deadline 前的瞬时连接故障继续
+// 轮询等待，其余查询失败与超时显式报错，并带上交付 ID 以便用 --delivery-id 接续查询。
 func waitForDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		detail, err := d.status(ctx, deliveryID)
 		if err != nil {
-			return detail, err
-		}
-		state := detail.DeployState()
-		progressf(out, "  deploy state: %s\n", state)
-		if model.DeployTerminal(state) {
-			return detail, nil
-		}
-		if !time.Now().Before(deadline) {
-			return detail, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, state)
+			if !transientDeployErr(err) || !time.Now().Before(deadline) {
+				return detail, err
+			}
+			progressf(out, "  deploy api blip: %v (retrying)\n", err)
+		} else {
+			state := detail.DeployState()
+			progressf(out, "  deploy state: %s\n", state)
+			if model.DeployTerminal(state) {
+				return detail, nil
+			}
+			if !time.Now().Before(deadline) {
+				return detail, fmt.Errorf("delivery %s did not reach a terminal deploy state within %s (last state %q)", deliveryID, timeout, state)
+			}
 		}
 		select {
 		case <-ctx.Done():
