@@ -31,7 +31,7 @@ func (c *Client) SubmitDelivery(ctx context.Context, req model.SubmitDeliveryReq
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, nil, errorFromResponse(resp)
+		return resp.StatusCode, nil, c.errorFromResponse(resp)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {

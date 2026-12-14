@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,32 @@ type Client struct {
 	NodeID  string
 	NodeKey ed25519.PrivateKey
 	Bearer  string
+	// Credential 是使用中的凭据类别名；鉴权被拒时随 HTTPError 返回，
+	// CLI 据此决定重新索取哪一个凭据。
+	Credential string
+}
+
+// HTTPError 是非 2xx 响应的结构化错误，保留与原纯文本错误一致的字形。
+type HTTPError struct {
+	Method     string
+	Path       string
+	Status     int
+	Snippet    string
+	Credential string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("%s %s -> %d: %s", e.Method, e.Path, e.Status, e.Snippet)
+}
+
+// AuthRejected 判断错误链里是否为 401/403 凭据被拒，并带回使用中的凭据类别。
+func AuthRejected(err error) (string, bool) {
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) &&
+		(httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden) {
+		return httpErr.Credential, true
+	}
+	return "", false
 }
 
 // New 构造客户端。
@@ -89,7 +116,7 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errorFromResponse(resp)
+		return c.errorFromResponse(resp)
 	}
 	if out == nil {
 		return nil
@@ -117,7 +144,7 @@ func (c *Client) PostJSON(ctx context.Context, path string, in, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errorFromResponse(resp)
+		return c.errorFromResponse(resp)
 	}
 	if out == nil {
 		return nil
@@ -133,7 +160,7 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errorFromResponse(resp)
+		return c.errorFromResponse(resp)
 	}
 	return nil
 }
@@ -153,7 +180,7 @@ func (c *Client) ResolveLatest(ctx context.Context, project, channel string) (*m
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, errorFromResponse(resp)
+		return nil, c.errorFromResponse(resp)
 	}
 	var out model.ResolveResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -189,7 +216,7 @@ func (c *Client) LookupVersion(ctx context.Context, project, channel, version st
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, errorFromResponse(resp)
+		return nil, c.errorFromResponse(resp)
 	}
 	var out model.ResolveResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -219,7 +246,7 @@ func (c *Client) FetchBlob(ctx context.Context, digest string) (io.ReadCloser, i
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		return nil, 0, errorFromResponse(resp)
+		return nil, 0, c.errorFromResponse(resp)
 	}
 	return resp.Body, resp.ContentLength, nil
 }
@@ -235,12 +262,18 @@ func (c *Client) UploadBlob(ctx context.Context, digest string, r io.Reader) err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errorFromResponse(resp)
+		return c.errorFromResponse(resp)
 	}
 	return nil
 }
 
-func errorFromResponse(resp *http.Response) error {
+// errorFromResponse 把非 2xx 响应转成结构化的 HTTPError（字形与原纯文本一致），
+// 并携带客户端当前使用的凭据类别，供上层判断是否重新索取凭据。
+func (c *Client) errorFromResponse(resp *http.Response) error {
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("%s %s -> %d: %s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	return &HTTPError{
+		Method: resp.Request.Method, Path: resp.Request.URL.Path,
+		Status: resp.StatusCode, Snippet: strings.TrimSpace(string(snippet)),
+		Credential: c.Credential,
+	}
 }
