@@ -26,9 +26,13 @@ func (r *resourceFlags) Set(value string) error {
 
 func run(ctx context.Context, args []string, transport http.RoundTripper) error {
 	// grail ci 子命令：交付配置驱动的检查、构建、发布与交付版本提交。
+	// grail login：一次性录入并持久化凭据到本地凭据库。
 	// 其余参数仍是原有的标志位发布方式，行为不变。
 	if len(args) > 0 && args[0] == "ci" {
 		return runCI(ctx, args[1:], transport, os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "login" {
+		return runLogin(ctx, args[1:], transport, os.Stdout)
 	}
 	flags := flag.NewFlagSet("grail", flag.ContinueOnError)
 	base := flags.String("base-url", "", "Cupbearer distribution origin")
@@ -66,7 +70,8 @@ func run(ctx context.Context, args []string, transport http.RoundTripper) error 
 		}
 		input.Resources = append(input.Resources, localResource{parts[0], parts[1], parts[2]})
 	}
-	result, err := publish(ctx, input, os.Getenv("GRAIL_PUBLISH_TOKEN"), os.Getenv("GRAIL_READ_TOKEN"), transport)
+	// 令牌：显式 env 优先，其次本地凭据库（grail login），都没有则维持原报错路径。
+	result, err := publish(ctx, input, peekCredential(credPublish), peekCredential(credRead), transport)
 	if err != nil {
 		return err
 	}
