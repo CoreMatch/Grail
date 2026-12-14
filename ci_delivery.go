@@ -516,9 +516,11 @@ func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID strin
 // applied/failed/rejected 等真终态。
 // deadline 前的 404 视为交付尚未被编排面发现，deadline 前的瞬时连接故障视为
 // 编排面在重启，两者都继续轮询而不是报废交付。
+// 重批不设轮数上限：多仓并行时编排面串行 apply，每次别仓 apply 完成都会让
+// 本仓计划的基线漂移、批准被作废退回 pending-approval，队列尾部的仓要反复
+// 重批多次才轮得到；唯一兜底是 deadline（超时显式报错）。
 func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
-	approvalRounds := 0
 	var last model.DeployDeliveryDetail
 	for {
 		detail, err := d.status(ctx, deliveryID)
@@ -537,17 +539,12 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 			state := detail.DeployState()
 			progressf(out, "  deploy state: %s\n", state)
 			if state == model.DeployStatePendingApproval {
-				if approvalRounds >= 3 {
-					return detail, fmt.Errorf("delivery %s is still pending approval after %d auto approve/apply rounds", deliveryID, approvalRounds)
-				}
 				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out); err != nil {
 					if transientDeployErr(err) && time.Now().Before(deadline) {
 						progressf(out, "  approve/apply round interrupted: %v (retrying)\n", err)
 					} else {
 						return detail, err
 					}
-				} else {
-					approvalRounds++
 				}
 				continue
 			}

@@ -575,3 +575,51 @@ func TestDriveDeployReapprovesAfterDrift(t *testing.T) {
 		t.Fatalf("the re-approval must quote the fresh plan digest, got %v", approvedDigests)
 	}
 }
+
+// TestDriveDeployReapprovesWithoutRoundCap 串行 apply 队列下基线会反复漂移，
+// 队列尾部的仓要在 pending-approval 上重批远超 3 轮才轮得到执行槽：
+// driveDeploy 不得设轮数上限，必须持续重批直到 applied。
+func TestDriveDeployReapprovesWithoutRoundCap(t *testing.T) {
+	pending := `{"success":true,"message":"ok","data":{"delivery_id":"ci-busy",` +
+		`"state":"pending-approval","plan":{"plan_digest":"sha256:cd","steps":[{"name":"switch","action":"modify"}]}}}`
+	const driftRounds = 5 // 旧实现撑到第 3 轮就报废；这里必须熬过去。
+	// 每轮重批消耗两次 GET（状态 + currentPlanDigest），第 6 轮 apply 才被受理。
+	states := []string{
+		pending, pending, pending, pending, pending, pending,
+		pending, pending, pending, pending, pending, pending,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applying"}}`,
+		`{"success":true,"message":"ok","data":{"delivery_id":"ci-busy","state":"applied"}}`,
+	}
+	reads, applies, approves := 0, 0, 0
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/approve"):
+			approves++
+			return respond(req, http.StatusOK, `{"success":true,"message":"ok"}`), nil
+		case strings.HasSuffix(req.URL.Path, "/apply"):
+			applies++
+			if applies <= driftRounds {
+				return respond(req, http.StatusBadRequest,
+					`{"success":false,"message":"plan changed since it was approved (drift); approval invalidated, re-approve plan sha256:cd",`+
+						`"data":{"plan_digest":"sha256:cd"}}`), nil
+			}
+			return respond(req, http.StatusAccepted, `{"success":true,"message":"accepted"}`), nil
+		default:
+			body := states[min(reads, len(states)-1)]
+			reads++
+			return respond(req, http.StatusOK, body), nil
+		}
+	})
+	d := newDeployClient("https://deploy.example.com", "deploy-token", transport)
+	var out bytes.Buffer
+	detail, err := driveDeploy(t.Context(), d, "ci-busy", time.Millisecond, 5*time.Second, &out)
+	if err != nil {
+		t.Fatalf("repeated drift must keep re-approving, not give up: %v\n%s", err, out.String())
+	}
+	if detail.DeployState() != model.DeployStateApplied {
+		t.Fatalf("must reach applied, got %s", detail.DeployState())
+	}
+	if approves != driftRounds+1 || applies != driftRounds+1 {
+		t.Fatalf("expected %d approve/apply rounds, got approves=%d applies=%d", driftRounds+1, approves, applies)
+	}
+}
