@@ -777,3 +777,50 @@ func TestCIRunRequiresConfigAndEnvironment(t *testing.T) {
 		t.Fatalf("--help must exit cleanly: %+v %v", opts, err)
 	}
 }
+
+// TestCIAllDowngradesArtifactsOnlyRepo 端到端验证 `grail ci all` 的纯产物仓降级：
+// runCIAll 必须把 All 传进每仓选项，否则 executeCI 识别不出全量模式，
+// 校验会因缺 desired 直接拒绝整个仓库。
+func TestCIAllDowngradesArtifactsOnlyRepo(t *testing.T) {
+	w := newWorkspace(t, []testProject{{name: "plugin"}})
+	raw, err := os.ReadFile(w.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 剥掉 desired/constraints 与环境 env_manifest，模拟纯产物（插件）仓。
+	var kept []string
+	skipDelivery := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "    desired:" {
+			skipDelivery = true
+		}
+		if skipDelivery {
+			if strings.TrimSpace(line) == "approval_required: false" {
+				skipDelivery = false
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "    env_manifest:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if err := os.WriteFile(w.config, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(w.root)
+	t.Setenv("GRAIL_PUBLISH_TOKEN", "publish-token")
+	t.Setenv("GRAIL_READ_TOKEN", "read-token")
+	origin := newFakeOrigin(t)
+	var out bytes.Buffer
+	if err := runCI(t.Context(), []string{"all"}, origin, &out); err != nil {
+		t.Fatalf("grail ci all over an artifacts-only repo: %v\n%s", err, out.String())
+	}
+	if _, _, publishes, submits := origin.snapshot(); len(publishes) != 1 || len(submits) != 0 {
+		t.Fatalf("artifacts-only repo must publish without submitting a delivery, got %d/%d\n%s",
+			len(publishes), len(submits), out.String())
+	}
+	if !strings.Contains(out.String(), "artifacts-only repo (no desired declared)") {
+		t.Fatalf("the downgrade must be reported:\n%s", out.String())
+	}
+}

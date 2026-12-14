@@ -103,7 +103,8 @@ func runCIAll(ctx context.Context, opts *ciOptions, transport http.RoundTripper,
 		}
 		progressf(out, "\n===== [%d/%d] %s =====\n", i+1, len(configs), label)
 		sub := *opts
-		sub.All = false
+		// All 保持为 true：executeCI 依赖它识别全量模式（纯产物仓自动降级）；
+		// 单仓入口在 runCI 处分流，runCIWithAuthRetry 不会再触发展开逻辑。
 		sub.Config = cfgPath
 		if err := runCIWithAuthRetry(ctx, &sub, transport, out); err != nil {
 			failures++
