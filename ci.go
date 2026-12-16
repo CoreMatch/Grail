@@ -318,7 +318,12 @@ func deliveryArtifacts(cfg *deliveryConfig, platform string, names []string, del
 		return selected, nil
 	}
 	for _, name := range names {
-		declared, err := cfg.Projects[name].artifactsFor(platform)
+		// 站点归档按 static 平台选取，与环境的服务运行平台无关。
+		sitePlatform := platform
+		if cfg.Projects[name].Kind == "static_site" {
+			sitePlatform = "static"
+		}
+		declared, err := cfg.Projects[name].artifactsFor(sitePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("project %s: %w", name, err)
 		}
@@ -438,9 +443,16 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 			strings.Join(missing, ", "), describeBlocked(cfg, names, failed), describeFailures(rows))
 	}
 
+	// producer 站点从各服务 pinned 检出的 deploy-manifest facts.static_site 展开；
+	// 没有环境绑定的站点不参与交付（打印 unmanaged），交付保持纯服务形状。
+	producerSites, err := expandProducerSites(names, cfg.Projects, pins, manifestPin.Sites, out)
+	if err != nil {
+		return err
+	}
 	manifest, err := assembleDelivery(deliveryInput{
 		Environment: opts.Environment, EnvManifest: manifestPin, Names: names,
-		Projects: cfg.Projects, Pins: pins, Artifacts: deliveryRefs, Now: time.Now(),
+		Projects: cfg.Projects, Pins: pins, Artifacts: deliveryRefs,
+		ProducerSites: producerSites, Now: time.Now(),
 	})
 	if err != nil {
 		return err
@@ -454,10 +466,10 @@ func publishAndDeliver(ctx context.Context, opts *ciOptions, cfg *deliveryConfig
 		outcome = "identical retry accepted"
 	}
 	// seq、issuer 只取自验签通过的负载，不取本地推导的内容。
-	progressf(out, "delivery %s submitted (%s) seq %d issuer %s services %d env revision %s\n",
-		signed.DeliveryID, outcome, signed.Seq, signed.Issuer, len(manifest.Services), manifest.EnvManifest.Revision)
+	progressf(out, "delivery %s submitted (%s) seq %d issuer %s services %d sites %d env revision %s\n",
+		signed.DeliveryID, outcome, signed.Seq, signed.Issuer, len(manifest.Services), len(manifest.Sites), manifest.EnvManifest.Revision)
 	if opts.Wait {
-		return followDeploy(ctx, opts, env, manifest.DeliveryID, transport, out)
+		return followDeploy(ctx, opts, env, manifest.DeliveryID, hasRetireSite(manifest.Sites), transport, out)
 	}
 	return nil
 }
@@ -575,14 +587,19 @@ func queryDelivery(ctx context.Context, opts *ciOptions, env *environmentConfig,
 				artifact.Resource, artifact.Digest, artifact.Size)
 		}
 	}
+	for _, site := range manifest.Sites {
+		progressf(out, "  site %s (%s) intent %s domain %s\n",
+			site.ServiceID, site.ContentSource, site.Binding.Intent, site.Binding.PrimaryDomain)
+	}
 	if opts.Wait {
-		return followDeploy(ctx, opts, env, manifest.DeliveryID, transport, out)
+		return followDeploy(ctx, opts, env, manifest.DeliveryID, hasRetireSite(manifest.Sites), transport, out)
 	}
 	return nil
 }
 
 // followDeploy 轮询部署状态并报告结果；失败时带上交付 ID 以便接续查询。
-func followDeploy(ctx context.Context, opts *ciOptions, env *environmentConfig, deliveryID string, transport http.RoundTripper, out io.Writer) error {
+// manualOnly 表示交付含退役站点：即使 --approve 也不自动批准，待审批即收尾。
+func followDeploy(ctx context.Context, opts *ciOptions, env *environmentConfig, deliveryID string, manualOnly bool, transport http.RoundTripper, out io.Writer) error {
 	token, err := resolveCredential(credDeploy, "")
 	if err != nil {
 		return err
@@ -590,7 +607,11 @@ func followDeploy(ctx context.Context, opts *ciOptions, env *environmentConfig, 
 	deploy := newDeployClient(env.CupbearerBaseURL, token, transport)
 	var status model.DeployDeliveryDetail
 	if opts.Approve {
-		status, err = driveDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out)
+		var driveOpts []func(*applyDrive)
+		if manualOnly {
+			driveOpts = append(driveOpts, func(st *applyDrive) { st.manualOnly = true })
+		}
+		status, err = driveDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out, driveOpts...)
 	} else {
 		status, err = waitForDeploy(ctx, deploy, deliveryID, opts.PollInterval, opts.WaitTimeout, out)
 	}

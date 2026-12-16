@@ -32,16 +32,46 @@ type deliveryConfig struct {
 }
 
 type projectConfig struct {
-	Repo         *string            `yaml:"repo"`
-	GitRepo      string             `yaml:"git_repo"`
-	ServiceID    *string            `yaml:"service_id"`
-	GrailProject *string            `yaml:"grail_project"`
-	Channel      *string            `yaml:"channel"`
-	Build        *buildConfig       `yaml:"build"`
-	DependsOn    []string           `yaml:"depends_on"`
-	Desired      *desiredConfig     `yaml:"desired"`
-	Migrations   []migrationConfig  `yaml:"migrations"`
-	Constraints  *constraintsConfig `yaml:"constraints"`
+	Repo         *string `yaml:"repo"`
+	GitRepo      string  `yaml:"git_repo"`
+	ServiceID    *string `yaml:"service_id"`
+	GrailProject *string `yaml:"grail_project"`
+	Channel      *string `yaml:"channel"`
+	// Kind 区分服务与静态站点：缺省 service；static_site 交付站点而不是进程。
+	Kind string `yaml:"kind"`
+	// ContentSource 仅 static_site 使用：grail 由本仓构建站点归档；producer
+	// 站点不在 delivery.yaml 声明（单一事实源是 producer 的 deploy-manifest
+	// facts.static_site），此处声明 producer 会被拒绝。
+	ContentSource string             `yaml:"content_source"`
+	Site          *siteConfig        `yaml:"site"`
+	Build         *buildConfig       `yaml:"build"`
+	DependsOn     []string           `yaml:"depends_on"`
+	Desired       *desiredConfig     `yaml:"desired"`
+	Migrations    []migrationConfig  `yaml:"migrations"`
+	Constraints   *constraintsConfig `yaml:"constraints"`
+}
+
+// siteConfig 是静态站点的服务意图（routing/index/probes/redirects）。
+// 环境归属的字段（manager/域名/install_root/TLS）只来自环境清单的 sites 绑定，
+// 不在此声明；depends_on 缺省回落到项目级 depends_on。
+type siteConfig struct {
+	Routing   string               `yaml:"routing"` // static（缺省）| spa
+	Index     string               `yaml:"index"`   // 缺省 index.html
+	Probes    []siteProbeConfig    `yaml:"probes"`
+	Redirects []siteRedirectConfig `yaml:"redirects"`
+	DependsOn []string             `yaml:"depends_on"`
+}
+
+type siteProbeConfig struct {
+	Path   *string `yaml:"path"`
+	Status *int    `yaml:"status"`
+	File   string  `yaml:"file"`
+}
+
+type siteRedirectConfig struct {
+	From   *string `yaml:"from"`
+	To     *string `yaml:"to"`
+	Status *int    `yaml:"status"`
 }
 
 type buildConfig struct {
@@ -190,6 +220,19 @@ func (c *deliveryConfig) validateProject(name string, project *projectConfig, se
 	if project.Channel == nil || *project.Channel == "" {
 		v.addf("%s.channel is required", path)
 	}
+	switch project.Kind {
+	case "", "service":
+		if project.ContentSource != "" {
+			v.addf("%s.content_source is only valid for kind static_site", path)
+		}
+		if project.Site != nil {
+			v.addf("%s.site is only valid for kind static_site", path)
+		}
+	case "static_site":
+		c.validateStaticSite(name, path, project, v)
+	default:
+		v.addf("%s.kind %q must be service or static_site", path, project.Kind)
+	}
 	validateBuild(path+".build", project.Build, v)
 
 	seen := map[string]bool{}
@@ -210,7 +253,7 @@ func (c *deliveryConfig) validateProject(name string, project *projectConfig, se
 	}
 
 	if project.Desired == nil {
-		if deliver {
+		if deliver && project.Kind != "static_site" {
 			v.addf("%s.desired is required when submitting a delivery", path)
 		}
 	} else {
@@ -222,6 +265,88 @@ func (c *deliveryConfig) validateProject(name string, project *projectConfig, se
 		}
 	} else {
 		validateConstraints(path+".constraints", project.Constraints, v)
+	}
+}
+
+// validateStaticSite 校验静态站点项目：内容来源只接受 grail（producer 站点的
+// 单一事实源是 producer 的 deploy-manifest facts.static_site）；服务意图在 site
+// 块，环境归属字段不在项目里声明；站点归档只有 static 平台。
+func (c *deliveryConfig) validateStaticSite(name, path string, project *projectConfig, v *configErrors) {
+	switch project.ContentSource {
+	case "grail":
+	case "producer":
+		v.addf("%s.content_source producer sites are declared by the producer's deploy-manifest facts.static_site, not in delivery.yaml", path)
+	case "":
+		v.addf("%s.content_source is required for kind static_site", path)
+	default:
+		v.addf("%s.content_source %q must be grail or producer", path, project.ContentSource)
+	}
+	if project.Desired != nil {
+		v.addf("%s.desired is not used for static_site: serving intent lives in site, environment binding lives in the env manifest sites", path)
+	}
+	if project.Site == nil {
+		v.addf("%s.site is required for kind static_site", path)
+	} else {
+		c.validateSite(name, path+".site", project.Site, v)
+	}
+	if project.Build != nil {
+		for _, platform := range project.Build.Platforms {
+			if platform != "static" {
+				v.addf("%s.build.platforms must be exactly [static] for static_site", path)
+				break
+			}
+		}
+		for i, artifact := range project.Build.Artifacts {
+			if artifact.Platform != nil && *artifact.Platform != "static" {
+				v.addf("%s.build.artifacts[%d].platform must be static for static_site", path, i)
+			}
+		}
+	}
+}
+
+func (c *deliveryConfig) validateSite(name, path string, site *siteConfig, v *configErrors) {
+	switch site.Routing {
+	case "", "static", "spa":
+	default:
+		v.addf("%s.routing %q must be static or spa", path, site.Routing)
+	}
+	if len(site.Probes) == 0 {
+		v.addf("%s.probes must list at least one probe", path)
+	}
+	for i, probe := range site.Probes {
+		item := fmt.Sprintf("%s.probes[%d]", path, i)
+		if probe.Path == nil || !strings.HasPrefix(*probe.Path, "/") {
+			v.addf("%s.path must start with /", item)
+		}
+		if probe.Status == nil || *probe.Status < 100 || *probe.Status > 599 {
+			v.addf("%s.status must be within 100..599", item)
+		}
+	}
+	for i, redirect := range site.Redirects {
+		item := fmt.Sprintf("%s.redirects[%d]", path, i)
+		if redirect.From == nil || !strings.HasPrefix(*redirect.From, "/") {
+			v.addf("%s.from must start with /", item)
+		}
+		if redirect.To == nil || *redirect.To == "" {
+			v.addf("%s.to is required", item)
+		}
+		if redirect.Status == nil {
+			v.addf("%s.status is required", item)
+		} else if *redirect.Status != 301 && *redirect.Status != 302 && *redirect.Status != 307 && *redirect.Status != 308 {
+			v.addf("%s.status must be 301, 302, 307 or 308", item)
+		}
+	}
+	seen := map[string]bool{}
+	for _, dep := range site.DependsOn {
+		switch {
+		case dep == name:
+			v.addf("%s.depends_on must not reference itself", path)
+		case c.Projects[dep] == nil:
+			v.addf("%s.depends_on references unknown project %q", path, dep)
+		case seen[dep]:
+			v.addf("%s.depends_on lists %q twice", path, dep)
+		}
+		seen[dep] = true
 	}
 }
 

@@ -46,6 +46,9 @@ type fakeOrigin struct {
 	// tamperedDeliveries 为真时，签名后的负载被改写（签名与内容不再匹配）。
 	tamperedDeliveries bool
 	foreignPriv        ed25519.PrivateKey
+	// legacyStripping 为真时模拟旧原站：签收时丢弃未知字段（schema_version、
+	// sites），签名依然有效但负载已被降级——用于意图校验测试。
+	legacyStripping bool
 }
 
 // deliveryRecord 是原站签收的一次交付：请求内容、签发的清单与签名信封。
@@ -201,6 +204,10 @@ func (f *fakeOrigin) issueDelivery(body model.SubmitDeliveryRequest) deliveryRec
 		Services:    body.Services,
 		Migrations:  body.Migrations,
 		Constraints: body.Constraints,
+	}
+	if !f.legacyStripping {
+		manifest.SchemaVersion = body.SchemaVersion
+		manifest.Sites = body.Sites
 	}
 	key := f.rootPriv
 	if f.foreignDeliveries {
