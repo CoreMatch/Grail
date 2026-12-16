@@ -318,7 +318,12 @@ func deliveryArtifacts(cfg *deliveryConfig, platform string, names []string, del
 		return selected, nil
 	}
 	for _, name := range names {
-		declared, err := cfg.Projects[name].artifactsFor(platform)
+		// 站点归档按 static 平台选取，与环境的服务运行平台无关。
+		sitePlatform := platform
+		if cfg.Projects[name].Kind == "static_site" {
+			sitePlatform = "static"
+		}
+		declared, err := cfg.Projects[name].artifactsFor(sitePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("project %s: %w", name, err)
 		}

@@ -200,13 +200,15 @@ func deliveryArtifact(ref artifactRef) model.DeliveryArtifact {
 // submitRequest 把交付清单转成提交请求体：去掉服务端分配的 seq 与 issuer。
 func submitRequest(manifest model.DeliveryManifest) model.SubmitDeliveryRequest {
 	return model.SubmitDeliveryRequest{
-		DeliveryID:  manifest.DeliveryID,
-		IssuedAt:    manifest.IssuedAt,
-		Environment: manifest.Environment,
-		EnvManifest: manifest.EnvManifest,
-		Services:    manifest.Services,
-		Migrations:  manifest.Migrations,
-		Constraints: manifest.Constraints,
+		DeliveryID:    manifest.DeliveryID,
+		SchemaVersion: manifest.SchemaVersion,
+		IssuedAt:      manifest.IssuedAt,
+		Environment:   manifest.Environment,
+		EnvManifest:   manifest.EnvManifest,
+		Services:      manifest.Services,
+		Sites:         manifest.Sites,
+		Migrations:    manifest.Migrations,
+		Constraints:   manifest.Constraints,
 	}
 }
 
