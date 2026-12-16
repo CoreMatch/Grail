@@ -167,7 +167,7 @@ func TestParseEnvSiteBindingsRejectsBadInput(t *testing.T) {
 
 // producerFactsYAML 是 producer 仓 deploy-manifest.yaml 的站点事实样例。
 const producerFactsYAML = `
-project: hrpauth
+project: hrpauth-core
 facts:
   static_assets: web/dist
   static_site:
@@ -255,7 +255,7 @@ func TestExpandProducerSitesRejectsConflicts(t *testing.T) {
 		binding func(*model.DeliverySiteBinding)
 		want    string
 	}{
-		"project mismatch":  {strings.Replace(producerFactsYAML, "project: hrpauth", "project: haygg", 1), nil, "does not match grail_project"},
+		"project mismatch":  {strings.Replace(producerFactsYAML, "project: hrpauth-core", "project: hrpauth", 1), nil, "does not match service_id"},
 		"grail source":      {strings.Replace(producerFactsYAML, "content_source: producer", "content_source: grail", 1), nil, "must be producer"},
 		"missing id":        {strings.Replace(producerFactsYAML, "    service_id: portal-site\n", "", 1), nil, "service_id is required"},
 		"missing assets":    {strings.Replace(producerFactsYAML, "  static_assets: web/dist\n", "", 1), nil, "static_assets is required"},
@@ -292,7 +292,7 @@ func TestExpandProducerSitesRejectsConflicts(t *testing.T) {
 	cfg, _ := loadConfig(t, validDeliveryYAML)
 	pins = map[string]repoPin{
 		"hrpauth": {Dir: writeProducerManifest(t, producerFactsYAML)},
-		"haygg":   {Dir: writeProducerManifest(t, strings.Replace(producerFactsYAML, "project: hrpauth", "project: haygg", 1))},
+		"haygg":   {Dir: writeProducerManifest(t, strings.Replace(producerFactsYAML, "project: hrpauth-core", "project: hrpauth-yggdrasil", 1))},
 	}
 	unbound := portalBinding()
 	unbound.InstallRoot = ""

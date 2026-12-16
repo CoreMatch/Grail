@@ -87,9 +87,11 @@ func expandProducerSites(names []string, projects map[string]*projectConfig, pin
 			continue
 		}
 		facts := manifest.Facts.StaticSite
-		if manifest.Project != *project.GrailProject {
-			return nil, fmt.Errorf("project %s: deploy-manifest project %q does not match grail_project %q",
-				name, manifest.Project, *project.GrailProject)
+		// 提案 §3：manifest.project 必须匹配交付里的服务 ID（不是 grail_project，
+		// 两者可以不同，如 SDKHandler 的 ha-webui-sdkhandler vs sdkhandler）。
+		if manifest.Project != *project.ServiceID {
+			return nil, fmt.Errorf("project %s: deploy-manifest project %q does not match service_id %q",
+				name, manifest.Project, *project.ServiceID)
 		}
 		if facts.ContentSource != "producer" {
 			return nil, fmt.Errorf("project %s: facts.static_site.content_source must be producer", name)
