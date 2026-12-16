@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -473,7 +474,47 @@ func submitDelivery(ctx context.Context, cl *client.Client, manifest model.Deliv
 	if err != nil {
 		return status, model.DeliveryManifest{}, err
 	}
+	// 验签通过还不够：原站签回的负载必须与本地提交意图一致。旧原站丢弃未知
+	// 字段（sites/schema_version 被剥掉）时签名依然有效，但交付已不是我们提交
+	// 的那一份——报 dist_delivery_intent_mismatch，绝不进入审批/应用。
+	if err := verifyDeliveryIntent(manifest, signed); err != nil {
+		return status, model.DeliveryManifest{}, err
+	}
 	return status, signed, nil
+}
+
+// verifyDeliveryIntent 逐字段比对原站签署的交付与本地提交意图（seq/issuer 是
+// 服务端分配，不参与比对）。任何差异——schema_version 被降级、sites 被剥离、
+// 服务/约束/环境清单被改动——都报 dist_delivery_intent_mismatch。
+func verifyDeliveryIntent(local, signed model.DeliveryManifest) error {
+	want, got := submitRequest(local), submitRequest(signed)
+	if reflect.DeepEqual(want, got) {
+		return nil
+	}
+	var differences []string
+	if want.SchemaVersion != got.SchemaVersion {
+		differences = append(differences, fmt.Sprintf("schema_version %d -> %d", want.SchemaVersion, got.SchemaVersion))
+	}
+	if !reflect.DeepEqual(want.Sites, got.Sites) {
+		differences = append(differences, fmt.Sprintf("sites %d -> %d", len(want.Sites), len(got.Sites)))
+	}
+	if !reflect.DeepEqual(want.Services, got.Services) {
+		differences = append(differences, "services differ")
+	}
+	if !reflect.DeepEqual(want.EnvManifest, got.EnvManifest) {
+		differences = append(differences, "env_manifest differs")
+	}
+	if !reflect.DeepEqual(want.Migrations, got.Migrations) {
+		differences = append(differences, "migrations differ")
+	}
+	if !reflect.DeepEqual(want.Constraints, got.Constraints) {
+		differences = append(differences, "constraints differ")
+	}
+	if want.IssuedAt != got.IssuedAt || want.Environment != got.Environment || want.DeliveryID != got.DeliveryID {
+		differences = append(differences, "identity fields differ")
+	}
+	return fmt.Errorf("dist_delivery_intent_mismatch: delivery %s signed by origin differs from the submitted intent (%s); refusing to approve or apply",
+		local.DeliveryID, strings.Join(differences, ", "))
 }
 
 // describeDelivery 读取已提交交付版本的签名信封，验签后返回负载。
