@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"Grail/internal/model"
 )
 
 // repoPin 是一次交付固定的仓库输入：本地检出、HEAD 提交、工作区是否脏、
@@ -56,12 +58,14 @@ func pinRepo(ctx context.Context, dir, declaredGitRepo string) (repoPin, error) 
 	return pin, nil
 }
 
-// envManifestPin 是环境清单的固定引用：声明路径、环境仓修订、内容摘要。
+// envManifestPin 是环境清单的固定引用：声明路径、环境仓修订、内容摘要，
+// 以及清单为站点解析出的部署绑定（sites，规范化后随交付一起签名）。
 type envManifestPin struct {
 	Path     string
 	Revision string
 	Digest   string
 	Dirty    bool
+	Sites    []model.DeliverySiteBinding
 }
 
 // pinEnvManifest 固定环境清单：读取字节算摘要，并取其所属仓库的 HEAD 修订。
@@ -73,6 +77,11 @@ func pinEnvManifest(ctx context.Context, baseDir, declared string) (envManifestP
 		return pin, fmt.Errorf("env manifest: %w", err)
 	}
 	pin.Digest = digestBytes(data)
+	sites, err := parseEnvSiteBindings(data)
+	if err != nil {
+		return pin, fmt.Errorf("env manifest %s: %w", absolute, err)
+	}
+	pin.Sites = sites
 	dir := filepath.Dir(absolute)
 	revision, err := gitCommit(ctx, dir)
 	if err != nil {
