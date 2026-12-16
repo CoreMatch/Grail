@@ -77,10 +77,11 @@ func discoverDeliveryConfigs(root string, maxDepth int) ([]string, error) {
 	return found, nil
 }
 
-// hasDesired 判断选中项目里是否有任何一个声明了期望状态（可作为交付服务）。
+// hasDesired 判断选中项目里是否有任何一个可参与交付：服务声明了期望状态，
+// 静态站点声明了 site 块（站点没有 desired，环境绑定来自环境清单）。
 func hasDesired(cfg *deliveryConfig, names []string) bool {
 	for _, name := range names {
-		if p := cfg.Projects[name]; p != nil && p.Desired != nil {
+		if p := cfg.Projects[name]; p != nil && (p.Desired != nil || p.Kind == "static_site") {
 			return true
 		}
 	}

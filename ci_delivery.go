@@ -43,7 +43,12 @@ type deliveryInput struct {
 	// Artifacts 按声明顺序给出每个项目已签发的交付产物，首个是可执行产物；
 	// 缺任何一个产物都不组装清单（见 ci.go 的引用收集）。
 	Artifacts map[string][]artifactRef
-	Now       time.Time
+	// ProducerSites 是从各 producer 的 deploy-manifest facts.static_site 展开的
+	// 站点声明（含已解析的环境绑定）；grail 站点仍由 Projects/Names 声明。
+	ProducerSites []producerSiteDecl
+	// PriorSiteArtifacts 让退役站点复用此前已签发的产物（退役不需要新构建）。
+	PriorSiteArtifacts map[string]model.DeliveryArtifact
+	Now                time.Time
 }
 
 // assembleDelivery 组装交付清单：服务按依赖顺序排列，产物取已签发的真实摘要，
@@ -58,6 +63,10 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 		Services:   []model.DeliveryService{},
 		Migrations: []model.DeliveryMigration{},
 	}
+	delivered := map[string]bool{}
+	for _, name := range in.Names {
+		delivered[name] = true
+	}
 	for _, name := range in.Names {
 		project, ok := in.Projects[name]
 		if !ok {
@@ -67,55 +76,57 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 		if !ok {
 			return manifest, fmt.Errorf("project %q has no pinned repository", name)
 		}
-		refs, ok := in.Artifacts[name]
-		if !ok || len(refs) == 0 {
-			return manifest, fmt.Errorf("project %q has no published artifact", name)
-		}
-		// 声明顺序的首个产物是可执行产物（沿用 artifact 字段），其余是同一服务
-		// 交付的附属产物（如前端归档）。
-		artifact := refs[0]
-		desired := project.Desired
-		if desired == nil {
-			return manifest, fmt.Errorf("project %q declares no desired state", name)
-		}
-		service := model.DeliveryService{
-			ServiceID: *project.ServiceID,
-			GitRepo:   pin.GitRepo,
-			PanelName: *desired.PanelName,
-			Commit:    pin.Commit,
-			Artifact:  deliveryArtifact(artifact),
-			Desired: model.DesiredState{
-				Manager: *desired.Manager, InstallRoot: *desired.InstallRoot, WorkDir: desired.WorkDir,
-				BinaryName: *desired.BinaryName,
-				Ports:      []model.DeliveryPort{},
-				Domains:    append([]string{}, desired.Domains...),
-				DependsOn:  []string{},
-				Health: model.HealthCheck{
-					Kind: *desired.Health.Kind, Target: *desired.Health.Target, ExpectStatus: *desired.Health.ExpectStatus,
+		if project.Kind != "static_site" {
+			refs, ok := in.Artifacts[name]
+			if !ok || len(refs) == 0 {
+				return manifest, fmt.Errorf("project %q has no published artifact", name)
+			}
+			// 声明顺序的首个产物是可执行产物（沿用 artifact 字段），其余是同一服务
+			// 交付的附属产物（如前端归档）。
+			artifact := refs[0]
+			desired := project.Desired
+			if desired == nil {
+				return manifest, fmt.Errorf("project %q declares no desired state", name)
+			}
+			service := model.DeliveryService{
+				ServiceID: *project.ServiceID,
+				GitRepo:   pin.GitRepo,
+				PanelName: *desired.PanelName,
+				Commit:    pin.Commit,
+				Artifact:  deliveryArtifact(artifact),
+				Desired: model.DesiredState{
+					Manager: *desired.Manager, InstallRoot: *desired.InstallRoot, WorkDir: desired.WorkDir,
+					BinaryName: *desired.BinaryName,
+					Ports:      []model.DeliveryPort{},
+					Domains:    append([]string{}, desired.Domains...),
+					DependsOn:  []string{},
+					Health: model.HealthCheck{
+						Kind: *desired.Health.Kind, Target: *desired.Health.Target, ExpectStatus: *desired.Health.ExpectStatus,
+					},
+					ConfigRefs: append([]string{}, desired.ConfigRefs...),
 				},
-				ConfigRefs: append([]string{}, desired.ConfigRefs...),
-			},
-		}
-		if len(refs) > 1 {
-			// 多产物服务把全部产物引用写进清单：附属产物也必须是已签发、可寻址的
-			// 产物，而不是靠部署方口头约定。单产物服务保持旧形状（只有 artifact），
-			// 清单字节与交付 ID 不变。
-			service.Artifacts = make([]model.DeliveryArtifact, 0, len(refs))
-			for _, ref := range refs {
-				service.Artifacts = append(service.Artifacts, deliveryArtifact(ref))
 			}
-		}
-		for _, port := range desired.Ports {
-			service.Desired.Ports = append(service.Desired.Ports, model.DeliveryPort{Name: *port.Name, Port: *port.Port})
-		}
-		for _, dep := range project.DependsOn {
-			dependency, ok := in.Projects[dep]
-			if !ok || dependency.ServiceID == nil {
-				return manifest, fmt.Errorf("project %q depends on %q which is not part of this delivery", name, dep)
+			if len(refs) > 1 {
+				// 多产物服务把全部产物引用写进清单：附属产物也必须是已签发、可寻址的
+				// 产物，而不是靠部署方口头约定。单产物服务保持旧形状（只有 artifact），
+				// 清单字节与交付 ID 不变。
+				service.Artifacts = make([]model.DeliveryArtifact, 0, len(refs))
+				for _, ref := range refs {
+					service.Artifacts = append(service.Artifacts, deliveryArtifact(ref))
+				}
 			}
-			service.Desired.DependsOn = append(service.Desired.DependsOn, *dependency.ServiceID)
+			for _, port := range desired.Ports {
+				service.Desired.Ports = append(service.Desired.Ports, model.DeliveryPort{Name: *port.Name, Port: *port.Port})
+			}
+			for _, dep := range project.DependsOn {
+				depID, err := deliveredServiceID(in, delivered, name, dep)
+				if err != nil {
+					return manifest, err
+				}
+				service.Desired.DependsOn = append(service.Desired.DependsOn, depID)
+			}
+			manifest.Services = append(manifest.Services, service)
 		}
-		manifest.Services = append(manifest.Services, service)
 
 		for _, migration := range project.Migrations {
 			manifest.Migrations = append(manifest.Migrations, model.DeliveryMigration{
@@ -130,13 +141,179 @@ func assembleDelivery(in deliveryInput) (model.DeliveryManifest, error) {
 			})
 		}
 	}
+	sites, err := assembleSites(in, delivered)
+	if err != nil {
+		return manifest, err
+	}
+	// 服务与站点共享同一 ID 命名空间：重复即报错，依赖图才可解析。
+	ids := map[string]bool{}
+	for _, service := range manifest.Services {
+		if ids[service.ServiceID] {
+			return manifest, fmt.Errorf("duplicate service_id %q in delivery", service.ServiceID)
+		}
+		ids[service.ServiceID] = true
+	}
+	for _, site := range sites {
+		if ids[site.ServiceID] {
+			return manifest, fmt.Errorf("duplicate service_id %q in delivery", site.ServiceID)
+		}
+		ids[site.ServiceID] = true
+		if site.ContentSource == "producer" && !ids[site.ProducerServiceID] {
+			return manifest, fmt.Errorf("site %q references producer %q which is not a service in this delivery",
+				site.ServiceID, site.ProducerServiceID)
+		}
+	}
 	constraints, err := mergeConstraints(in.Names, in.Projects)
 	if err != nil {
 		return manifest, err
 	}
 	manifest.Constraints = constraints
+	if len(sites) > 0 {
+		manifest.SchemaVersion = 2
+		manifest.Sites = sites
+		// 站点能力按意图推导；退役必须人工审批，绝不自动批准。
+		capabilities := []string{"site_read", "site_verify"}
+		bindings := make([]model.DeliverySiteBinding, 0, len(sites))
+		for _, site := range sites {
+			bindings = append(bindings, site.Binding)
+			if site.Binding.Intent == "retire" {
+				capabilities = appendUnique(capabilities, "site_retire")
+				manifest.Constraints.ApprovalRequired = true
+				continue
+			}
+			if site.ContentSource == "grail" {
+				capabilities = appendUnique(capabilities, "site_create", "site_bind", "site_configure")
+			} else {
+				capabilities = appendUnique(capabilities, "site_configure")
+			}
+			if site.Binding.TLS.Mode != "http" {
+				capabilities = appendUnique(capabilities, "site_certificate")
+			}
+		}
+		manifest.Constraints.RequiredCapabilities = appendUnique(manifest.Constraints.RequiredCapabilities, capabilities...)
+		manifest.EnvManifest.Sites = bindings
+	}
 	manifest.DeliveryID = newDeliveryID(submitRequest(manifest))
 	return manifest, nil
+}
+
+// deliveredServiceID 解析依赖目标的 service_id：服务与站点共享命名空间，
+// 依赖必须指向本次交付内的项目（服务或站点），否则是悬空引用。
+func deliveredServiceID(in deliveryInput, delivered map[string]bool, name, dep string) (string, error) {
+	dependency, ok := in.Projects[dep]
+	if !ok || dependency.ServiceID == nil || !delivered[dep] {
+		return "", fmt.Errorf("project %q depends on %q which is not part of this delivery", name, dep)
+	}
+	return *dependency.ServiceID, nil
+}
+
+// assembleSites 组装站点：grail 站点按 Names 声明顺序，producer 站点按展开顺序。
+// grail 站点必须已有环境绑定与 install_root；present 需要已签发的 static 产物，
+// retire 优先复用此前签发的产物（退役不需要新内容）。
+func assembleSites(in deliveryInput, delivered map[string]bool) ([]model.DeliverySite, error) {
+	var sites []model.DeliverySite
+	for _, name := range in.Names {
+		project := in.Projects[name]
+		if project.Kind != "static_site" {
+			continue
+		}
+		pin := in.Pins[name]
+		binding, ok := siteBindingFor(in.EnvManifest.Sites, *project.ServiceID)
+		if !ok {
+			return nil, fmt.Errorf("static site %q has no binding in env manifest sites (dist_delivery_sites_invalid)", *project.ServiceID)
+		}
+		if binding.InstallRoot == "" {
+			return nil, fmt.Errorf("static site %q: env binding install_root is required for grail sites (dist_delivery_sites_invalid)", *project.ServiceID)
+		}
+		desired, err := siteDesired(in, delivered, name, project)
+		if err != nil {
+			return nil, err
+		}
+		site := model.DeliverySite{
+			ServiceID:     *project.ServiceID,
+			ContentSource: "grail",
+			GitRepo:       pin.GitRepo,
+			Commit:        pin.Commit,
+			Desired:       desired,
+			Binding:       binding,
+		}
+		refs := in.Artifacts[name]
+		if binding.Intent == "retire" {
+			if prior, ok := in.PriorSiteArtifacts[site.ServiceID]; ok {
+				site.Artifact = &prior
+			} else if len(refs) > 0 {
+				artifact := deliveryArtifact(refs[0])
+				site.Artifact = &artifact
+			}
+		} else {
+			if len(refs) == 0 {
+				return nil, fmt.Errorf("static site %q has no published artifact", site.ServiceID)
+			}
+			if refs[0].Platform != "static" {
+				return nil, fmt.Errorf("static site %q artifact platform must be static, got %q", site.ServiceID, refs[0].Platform)
+			}
+			artifact := deliveryArtifact(refs[0])
+			site.Artifact = &artifact
+		}
+		sites = append(sites, site)
+	}
+	for _, decl := range in.ProducerSites {
+		sites = append(sites, model.DeliverySite{
+			ServiceID:         decl.ServiceID,
+			ContentSource:     "producer",
+			ProducerServiceID: decl.ProducerServiceID,
+			Desired:           decl.Desired,
+			Binding:           decl.Binding,
+		})
+	}
+	return sites, nil
+}
+
+// siteDesired 把 site 块规范化为交付形状；depends_on 缺省回落到项目级依赖，
+// 依赖解析走服务+站点共享命名空间。
+func siteDesired(in deliveryInput, delivered map[string]bool, name string, project *projectConfig) (model.DeliverySiteDesired, error) {
+	site := project.Site
+	desired := model.DeliverySiteDesired{
+		Routing:   site.Routing,
+		Index:     site.Index,
+		Probes:    []model.DeliverySiteProbe{},
+		Redirects: []model.DeliverySiteRedirect{},
+		DependsOn: []string{},
+	}
+	if desired.Routing == "" {
+		desired.Routing = "static"
+	}
+	if desired.Index == "" {
+		desired.Index = "index.html"
+	}
+	for _, probe := range site.Probes {
+		desired.Probes = append(desired.Probes, model.DeliverySiteProbe{Path: *probe.Path, Status: *probe.Status, File: probe.File})
+	}
+	for _, redirect := range site.Redirects {
+		desired.Redirects = append(desired.Redirects, model.DeliverySiteRedirect{From: *redirect.From, To: *redirect.To, Status: *redirect.Status})
+	}
+	deps := site.DependsOn
+	if deps == nil {
+		deps = project.DependsOn
+	}
+	for _, dep := range deps {
+		depID, err := deliveredServiceID(in, delivered, name, dep)
+		if err != nil {
+			return desired, err
+		}
+		desired.DependsOn = append(desired.DependsOn, depID)
+	}
+	return desired, nil
+}
+
+// hasRetireSite 报告交付里是否有退役意图的站点（退役审批必须人工完成）。
+func hasRetireSite(sites []model.DeliverySite) bool {
+	for _, site := range sites {
+		if site.Binding.Intent == "retire" {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeConstraints 合并参与交付的各项目约束：列表按依赖顺序去重合并，
@@ -483,6 +660,9 @@ func (d *deployClient) currentPlanDigest(ctx context.Context, deliveryID string,
 // 指纹与上次批准成功时相同就不再重批，只重试 apply；apply 撞上单飞 409 转入
 // 指数退避（本仓已批准，等执行槽空出来即可），漂移则清空绑定指纹强制重批。
 func (d *deployClient) autoApproveAndApply(ctx context.Context, deliveryID string, interval time.Duration, deadline time.Time, out io.Writer, st *applyDrive) error {
+	if st.manualOnly {
+		return nil // 退役交付：绝不自动批准
+	}
 	if time.Now().Before(st.nextApply) {
 		return nil // 排队退避窗口内，连批准探针都不打
 	}
@@ -529,6 +709,9 @@ type applyDrive struct {
 	approvedDigest string
 	nextApply      time.Time
 	backoff        time.Duration
+	// manualOnly 表示交付含退役站点：审批必须人工完成，CI 不自动批准，
+	// 待审批状态直接按待人工处置收尾（见 driveDeploy）。
+	manualOnly bool
 }
 
 // applyBackoffCap 是排队退避的增长上限：节点单飞串行十来个交付，每个跑完
@@ -563,10 +746,14 @@ func (st *applyDrive) reset(base time.Duration) {
 // 重批不设轮数上限：多仓并行时编排面串行 apply，每次别仓 apply 完成都会让
 // 本仓计划的基线漂移、批准被作废退回 pending-approval，队列尾部的仓要反复
 // 重批多次才轮得到；唯一兜底是 deadline（超时显式报错）。
-func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer) (model.DeployDeliveryDetail, error) {
+// opts 定制推进策略：含退役站点的交付置 manualOnly，待审批时不自动批准。
+func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interval, timeout time.Duration, out io.Writer, opts ...func(*applyDrive)) (model.DeployDeliveryDetail, error) {
 	deadline := time.Now().Add(timeout)
 	var last model.DeployDeliveryDetail
 	st := applyDrive{backoff: interval}
+	for _, opt := range opts {
+		opt(&st)
+	}
 	for {
 		detail, err := d.status(ctx, deliveryID)
 		if err != nil {
@@ -585,6 +772,10 @@ func driveDeploy(ctx context.Context, d *deployClient, deliveryID string, interv
 			progressf(out, "  deploy state: %s\n", state)
 			switch {
 			case state == model.DeployStatePendingApproval:
+				if st.manualOnly {
+					// 退役交付：审批留给人工，按待人工处置收尾，绝不自动批准。
+					return detail, nil
+				}
 				// 批准/应用轮照常走，但不再 continue 空转：统一落到轮询节流。
 				if err := d.autoApproveAndApply(ctx, deliveryID, interval, deadline, out, &st); err != nil {
 					if transientDeployErr(err) && time.Now().Before(deadline) {
